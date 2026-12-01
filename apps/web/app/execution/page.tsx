@@ -27,6 +27,7 @@ const AIMonitoringPanel = dynamic(() => import("../../components/ai/ai-monitorin
 const LiveOrderDialog = dynamic(() => import("../../components/live/live-order-dialog").then((module) => module.LiveOrderDialog), { ssr: false });
 const NextDayPanel = dynamic(() => import("../../components/execution/next-day-panel").then((module) => module.NextDayPanel), { ssr: false });
 const ScalperDesk = dynamic(() => import("../../components/scalper/scalper-desk").then((module) => module.ScalperDesk), { ssr: false, loading: () => <div className="algo-empty">Loading scalper…</div> });
+const PdlBfPanel = dynamic(() => import("../../components/execution/pdl-bf-panel").then((module) => module.PdlBfPanel), { ssr: false });
 const SniperPanel = dynamic(() => import("../../components/execution/sniper-panel").then((module) => module.SniperPanel), { ssr: false });
 const PremiumChart = dynamic(() => import("../../components/scalper/premium-chart").then((module) => module.PremiumChart), { ssr: false });
 
@@ -875,6 +876,8 @@ export default function ExecutionPage() {
 
       <div className="exec-content">
         <p className="exec-message" role="status">{message}</p>
+        {/* PDL-BF is the default auto-trading strategy: its own desk comes first. */}
+        <PdlBfPanel />
         <MarketIntelPanel symbol={symbol} onSymbolChange={switchIndex} onUsePlan={loadPlan} />
         <WhenVisible><HedgeStrategyPanel symbol={symbol} onSymbolChange={switchIndex} vix={quotes["INDIA VIX"] ?? null} trend={strategyTrend} /></WhenVisible>
         <AIMonitoringPanel symbol={symbol} strategyId={strategy.id} buildContext={aiContext} onLoadAdvice={loadAdvice} />
@@ -913,7 +916,7 @@ export default function ExecutionPage() {
               <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} onChange={(event) => void toggleAutoTrader(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>{strategy.name} · {symbol} · paper{sniperSelected ? " · 25% SL / 2x" : ` · ${riskReward}`}</small></label>
               <span className="exec-auto-status">{autoOn || autoTrader?.openTrade ? autoStatus : "Off: confirmed setups wait for you to place them. Turn on to let the server place them automatically, one trade at a time."}</span>
               {autoTrader?.enabled && !autoOtherStrategy && autoTrader.indices.some((index) => index !== symbol) ? <small className="mi-note">Also auto-executing: {autoTrader.indices.filter((index) => index !== symbol).join(", ")}</small> : null}
-              {autoOtherStrategy ? <small className="mi-note">The server is auto-executing {autoTrader?.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper AI" : "VWAP-EMA"} on {autoTrader?.indices.join(", ")}. Turning it on here switches the auto-trader to {strategy.name}.</small> : null}
+              {autoOtherStrategy ? <small className="mi-note">The server is auto-executing {autoTrader?.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper AI" : autoTrader?.strategy === "PDL_BF" ? "PDL-BF (default, see the PDL-BF desk above)" : "VWAP-EMA"} on {autoTrader?.indices.join(", ")}. Turning it on here switches the auto-trader to {strategy.name}.</small> : null}
             </div>
             {sniperSelected ? <SniperPanel sniper={sniperRead} decision={analysis?.pipeline?.decision} /> : null}
             {!sniperSelected ? <>

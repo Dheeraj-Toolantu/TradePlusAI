@@ -20,8 +20,11 @@ export async function GET(request: Request) {
     const exchange = instrument?.exchange ?? (symbol.startsWith("SENSEX") || symbol.startsWith("BANKEX") ? "BSE" : "NSE");
     const segment = instrument?.segment ?? "FNO";
     // Today's session plus the previous two days, so the first minutes of a session still show context.
+    // ?days=N (1-10) looks further back: PDL-BF needs the contract's whole previous session even after
+    // a weekend or an exchange holiday.
+    const days = Math.min(10, Math.max(1, Math.floor(Number(params.get("days")) || (timeframe === "1m" ? 1 : 3))));
     const end = new Date();
-    const start = new Date(end.getTime() - (timeframe === "1m" ? 1 : 3) * 86_400_000);
+    const start = new Date(end.getTime() - days * 86_400_000);
     const response = await createGrowwTransport().request(`/v1/historical/candle/range?exchange=${exchange}&segment=${encodeURIComponent(segment)}&trading_symbol=${encodeURIComponent(instrument?.tradingSymbol ?? symbol)}&start_time=${encodeURIComponent(toGrowwDate(start))}&end_time=${encodeURIComponent(toGrowwDate(end))}&interval_in_minutes=${INTERVALS[timeframe]}`, { method: "GET" });
     const payload = ((response as { payload?: Record<string, unknown> })?.payload ?? response) as Record<string, unknown>;
     const rows = (payload?.candles ?? []) as unknown[];

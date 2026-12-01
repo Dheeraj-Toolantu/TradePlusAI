@@ -1,0 +1,872 @@
+SOFTWARE REQUIREMENTS SPECIFICATION (SRS)
+PDL-BF STRATEGY – PREVIOUS DAY LOW BREAKDOWN FAILURE
+
+Document Type: Detailed Strategy Requirements
+Module: Automated Options Trading Engine
+Strategy: Previous Day Low Breakdown Failure (PDL-BF)
+Market: NSE – NIFTY / BANKNIFTY / SENSEX
+Instrument: CALL and PUT Options (Option Buying)
+Primary Timeframe: 5 Minutes
+Risk-Reward Ratio: 1:2
+Execution Modes: Paper Trading / Manual Confirmation / Automated Trading
+
+======================================================================
+1. STRATEGY OBJECTIVE
+======================================================================
+
+Develop an automated trading strategy that identifies CALL or PUT option
+contracts whose premium breaks below the previous trading day's low.
+
+The engine must detect a potential false breakdown (breakdown failure),
+where the option premium initially trades below its previous day's low
+but subsequently recovers and closes above that level on a completed
+5-minute candle.
+
+After confirmation, the engine must:
+1. Identify the qualifying option contract.
+2. Detect the breakdown of its previous day's low (PDL).
+3. Activate breakdown-failure monitoring.
+4. Wait for a completed 5-minute candle to close above PDL.
+5. Generate a BUY signal.
+6. Enter on the next 5-minute candle.
+7. Set stop-loss at the low of the confirmation candle.
+8. Calculate the target using a 1:2 risk-reward ratio.
+9. Manage the position until stop-loss or target is reached.
+
+The strategy must not enter merely because PDL has been breached.
+
+======================================================================
+2. CORE TRADING CONCEPT
+======================================================================
+
+The strategy is based on liquidity hunting and failed-breakdown
+psychology.
+
+When an option premium breaks below its previous day's low, traders may
+interpret the move as bearish continuation and sell or avoid buying the
+option. If the premium subsequently recovers and a completed 5-minute
+candle closes back above PDL, this may indicate a failed breakdown.
+
+The strategy attempts to participate in the recovery after this
+confirmation. A failed breakdown is a setup condition, not a guarantee
+of a reversal or profitable trade.
+
+Example – CALL option:
+
+Previous session levels:
+- Previous Day High: 150
+- Previous Day Low: 100
+- Previous Day Close: 125
+
+Current session:
+1. Premium trades below 100.
+2. Engine detects the PDL breakdown.
+3. Engine records the breakdown and monitors the contract.
+4. A completed 5-minute candle closes above 100.
+5. The setup is confirmed.
+6. Entry is attempted on the next 5-minute candle.
+7. Stop-loss is the low of the confirmation candle.
+8. Target is calculated at twice the entry-to-stop risk.
+
+Illustrative example:
+- PDL: 100
+- Confirmation candle low: 98
+- Next candle executable entry: 105
+- Risk per unit: 105 - 98 = 7
+- Target: 105 + (7 x 2) = 119
+
+All prices in this example are illustrative only.
+
+======================================================================
+3. SCOPE AND INSTRUMENT SELECTION
+======================================================================
+
+The strategy may support:
+- NIFTY options
+- BANKNIFTY options
+- SENSEX options
+
+The scanner must discover eligible CALL (CE) and PUT (PE) contracts
+according to configurable expiry, strike, premium and liquidity rules.
+
+IMPORTANT:
+Previous Day Low must be calculated separately for each option contract
+using that contract's own historical premium candles. It must not use
+the underlying index's previous-day low.
+
+The engine should initially support independent CE and PE scanning.
+The option type may be restricted by configuration in later versions.
+
+======================================================================
+4. FUNCTIONAL REQUIREMENTS
+======================================================================
+
+FR-01: AUTOMATIC OPTION SCANNER
+
+The engine must automatically scan eligible CALL and PUT option
+contracts.
+
+For each contract, retrieve or maintain:
+- Underlying symbol
+- Contract identifier / instrument token
+- Expiry date
+- Strike price
+- Option type (CE/PE)
+- Lot size
+- Previous session OHLC
+- Previous session volume, where available
+- Current LTP
+- Current 5-minute OHLC
+- Volume
+- Bid and ask prices
+- Open interest, where available
+
+The scanner must validate that the contract is active and tradable.
+
+FR-02: PREVIOUS DAY LOW CALCULATION
+
+PDL is the lowest traded premium price during the previous completed
+trading session for the same option contract.
+
+The engine must:
+1. Identify the previous valid exchange trading session.
+2. Retrieve the complete historical session data.
+3. Calculate the minimum traded price / lowest valid candle low.
+4. Store the PDL against the exact contract and current trading date.
+5. Keep the level fixed for the current session.
+
+The calculation must account for weekends, exchange holidays, special
+sessions and expiry dates. If reliable previous-session data is missing,
+the contract must not be traded.
+
+FR-03: BREAKDOWN DETECTION
+
+The engine must continuously monitor each eligible option contract.
+
+Breakdown condition:
+    Current session traded low < Previous Day Low
+
+For candle-based monitoring:
+    Current 5-minute candle low < PDL
+
+When the condition is first satisfied:
+- Set state to BREAKDOWN_DETECTED.
+- Record breakdown timestamp.
+- Record the price that breached PDL.
+- Record the lowest price observed after breakdown.
+- Activate recovery monitoring.
+- Generate a breakdown alert.
+
+The engine must not enter a trade at this stage.
+
+FR-04: BREAKDOWN-FAILURE CONFIRMATION
+
+After breakdown detection, the engine must wait for a fully completed
+5-minute candle.
+
+Confirmation condition:
+    Confirmation candle close > PDL
+
+Rules:
+- The candle must be fully closed.
+- The breakdown must have occurred earlier in the same setup.
+- The candle must belong to the same option contract.
+- The setup must not have been invalidated or expired.
+- Market data must be current and valid.
+- The contract must pass configured liquidity and execution checks.
+
+When all required conditions are satisfied:
+- Set state to CONFIRMED.
+- Store the confirmation candle's complete OHLCV data.
+- Store confirmation timestamp.
+- Set stop-loss reference to confirmation candle low.
+- Generate a confirmed-signal alert.
+
+A candle closing exactly at PDL does not qualify. The close must be
+strictly greater than PDL.
+
+FR-05: ENTRY EXECUTION
+
+Entry must be attempted on the next 5-minute candle after confirmation.
+
+Sequence:
+1. Wait until the confirmation candle is fully closed.
+2. Generate a confirmed BUY signal.
+3. Wait for the next 5-minute candle to begin.
+4. Submit the configured entry order at the first executable price,
+   or use the next candle's opening price as the backtest reference.
+5. Record actual broker fill price and filled quantity.
+
+The engine must not retrospectively enter at the confirmation candle
+close.
+
+If the next candle opens or trades at a price that makes the stop-loss
+invalid, or causes risk to exceed configured limits, skip the trade.
+
+A configurable maximum entry gap / entry distance must protect against
+late entries after a large opening jump.
+
+FR-06: STOP-LOSS CALCULATION
+
+Stop-loss is the low of the 5-minute confirmation candle.
+
+    Stop_Loss = Confirmation_Candle_Low
+
+A valid long option trade requires:
+    Entry_Price > Stop_Loss
+
+If entry price is equal to or below stop-loss, reject the trade.
+
+The engine must validate tick size and order-price rules before
+submitting protective orders.
+
+FR-07: TARGET CALCULATION
+
+For a long option position:
+
+    Risk_Per_Unit = Entry_Price - Stop_Loss
+    Target_Price = Entry_Price + (Risk_Per_Unit x 2)
+
+Illustrative example:
+- Entry: 105
+- Stop-loss: 100
+- Risk per unit: 5
+- Risk-reward ratio: 1:2
+- Target: 115
+
+The target must be recalculated from the actual average filled entry
+price, not merely the intended order price.
+
+The 1:2 ratio is a gross price-based ratio. Brokerage, taxes, exchange
+charges, spread and slippage may reduce the net realised reward/risk.
+
+FR-08: POSITION SIZING
+
+Position size must be determined from a configurable maximum monetary
+risk per trade.
+
+    Risk_Per_Unit = Entry_Price - Stop_Loss
+    Raw_Quantity = Floor(Max_Risk_Amount / Risk_Per_Unit)
+
+The final quantity must be rounded down to a valid multiple of the
+contract lot size.
+
+Also validate:
+- Available funds / margin
+- Maximum risk per trade
+- Maximum daily loss
+- Maximum trades per day
+- Maximum simultaneous positions
+- Lot size and freeze quantity limits
+- Estimated brokerage and transaction costs
+
+FR-09: POSITION AND EXIT MANAGEMENT
+
+After execution, the engine must:
+- Monitor live premium and market data health.
+- Track actual filled quantity and average entry price.
+- Monitor stop-loss and target.
+- Track unrealised and realised P&L.
+- Submit and monitor exit orders.
+- Update position and strategy state.
+- Prevent duplicate entry and exit orders.
+
+Exit when stop-loss or target execution is confirmed. Use broker order
+updates and actual fills as the source of truth.
+
+The engine must define how to handle gaps, partial fills, rejected
+orders, cancelled orders and failed protective-order placement.
+
+======================================================================
+5. STRATEGY STATE MANAGEMENT
+======================================================================
+
+Each option contract/setup must have an independent state.
+
+SCANNING:
+Searching for a PDL breakdown.
+
+BREAKDOWN_DETECTED:
+The contract has traded below PDL.
+
+WAITING_FOR_RECOVERY:
+Monitoring completed candles for a close back above PDL.
+
+CONFIRMED:
+A completed 5-minute candle has closed above PDL.
+
+ENTRY_PENDING:
+Waiting for the next candle and validating entry conditions.
+
+POSITION_OPEN:
+The entry order has filled and a position is open.
+
+TARGET_HIT:
+Target exit has been filled.
+
+STOPLOSS_HIT:
+Stop-loss exit has been filled.
+
+INVALIDATED:
+The setup has failed a configured invalidation rule.
+
+EXPIRED:
+The setup or contract is no longer eligible for trading.
+
+The engine must prevent duplicate entries for the same setup unless
+re-entry is explicitly enabled. Re-entry must have separate rules and
+must be disabled by default.
+
+======================================================================
+6. CONFIGURATION PARAMETERS
+======================================================================
+
+All parameters should be configurable without code changes.
+
+Parameter                         Suggested default
+---------------------------------------------------------------
+Strategy                          PDL-BF
+Underlying                        NIFTY (configurable)
+Option types                      CE and PE independently
+Expiry                            Configurable
+Candle timeframe                  5 minutes
+Breakdown reference               Previous session option PDL
+Breakdown condition               Traded low < PDL
+Confirmation                      Completed candle close > PDL
+Entry                             Next candle / first executable price
+Stop-loss                         Confirmation candle low
+Risk-reward                       1:2
+Trading mode                      Paper
+Maximum trades per day            3 (configurable)
+Re-entry                          Disabled
+Maximum capital risk              User configurable
+Minimum volume                    User configurable
+Minimum open interest             Optional/configurable
+Maximum bid-ask spread             User configurable
+Maximum entry gap                  User configurable
+Setup expiry / timeout             User configurable
+Trading time window                User configurable
+
+The above are starting configuration suggestions, not validated
+optimal values.
+
+======================================================================
+7. OPTION SELECTION AND FILTERING
+======================================================================
+
+The scanner must apply configurable filters before allowing a contract
+to generate an executable trade:
+
+1. Valid expiry and active contract.
+2. Sufficient historical data to calculate PDL.
+3. Minimum traded volume.
+4. Minimum open interest, if available.
+5. Maximum bid-ask spread.
+6. Minimum and maximum premium.
+7. Valid market depth, where available.
+8. Fresh market data.
+9. Contract is not suspended or otherwise restricted.
+
+If multiple options confirm at approximately the same time, the engine
+may rank them using:
+- Relative volume
+- Liquidity
+- Bid-ask spread
+- Recovery candle strength
+- Breakdown depth
+- Recovery speed
+
+The ranking method must be configurable and logged. Ranking must not
+override risk controls or create multiple positions beyond configured
+limits.
+
+======================================================================
+8. ALERT MANAGEMENT
+======================================================================
+
+Generate alerts for:
+- PDL calculated; contract ready for monitoring.
+- PDL breakdown detected.
+- Recovery monitoring started.
+- Price approaching PDL.
+- Breakdown failure confirmed.
+- Entry validation passed or failed.
+- Entry order submitted.
+- Entry order filled / partially filled / rejected.
+- Stop-loss triggered.
+- Target achieved.
+- Setup invalidated or expired.
+- Market data disconnected or recovered.
+
+Alert channels may include:
+- Trading dashboard
+- Desktop notifications
+- Telegram integration (optional)
+- Mobile notifications (optional)
+
+Each alert must include timestamp, underlying, contract, expiry,
+option type, strike, PDL, current price and setup state as applicable.
+
+======================================================================
+9. DASHBOARD REQUIREMENTS
+======================================================================
+
+A. ACTIVE SCANNER
+
+Display:
+- Underlying
+- Option type
+- Strike
+- Expiry
+- Previous Day Low
+- Current LTP
+- Breakdown low
+- State
+- Last update time
+
+B. CONFIRMED SIGNALS
+
+Display:
+- Contract details
+- Breakdown timestamp and price
+- PDL
+- Confirmation candle OHLC
+- Confirmation timestamp
+- Entry reference price
+- Stop-loss
+- Target
+- Risk-reward ratio
+- Validation status
+
+C. OPEN POSITIONS
+
+Display:
+- Contract
+- Entry price
+- Current LTP
+- Stop-loss
+- Target
+- Quantity and filled quantity
+- Unrealised P&L
+- Order status
+- Position status
+
+D. STRATEGY PERFORMANCE
+
+Display:
+- Total breakdowns
+- Confirmed signals
+- Executed trades
+- Winning trades
+- Losing trades
+- Win percentage
+- Average win and loss
+- Profit factor
+- Net P&L after costs
+- Maximum drawdown
+- Average holding time
+- CE versus PE performance
+- Performance by expiry and weekday
+
+======================================================================
+10. TECHNICAL ARCHITECTURE
+======================================================================
+
+Recommended modules:
+
+A. MARKET DATA LAYER
+- Broker market-data integration
+- Historical OHLC retrieval
+- Live WebSocket feed
+- 5-minute candle aggregation or validation
+- Data freshness and gap detection
+
+B. CONTRACT DISCOVERY
+- Option instrument master
+- Expiry and strike discovery
+- Lot size and tradability validation
+
+C. LEVEL CALCULATION
+- Previous trading session identification
+- Per-contract PDL calculation
+- Level persistence and validation
+
+D. STRATEGY SCANNER
+- Contract scanning
+- Breakdown detection
+- Setup state management
+
+E. SIGNAL ENGINE
+- Completed candle validation
+- Breakdown-failure confirmation
+- Entry eligibility and signal generation
+
+F. EXECUTION ENGINE
+- Paper and live execution adapters
+- Next-candle entry handling
+- Broker order submission
+- Order and fill reconciliation
+
+G. RISK MANAGEMENT
+- Position sizing
+- SL and target calculation
+- Daily loss and trade limits
+- Exposure controls
+
+H. STORAGE LAYER
+Recommended: PostgreSQL for configuration, signals, orders and trades.
+Historical OHLC data may be stored separately according to data volume.
+
+I. DASHBOARD
+Recommended: React-based interface with real-time scanner, signals,
+positions, logs and performance analytics.
+
+J. BROKER INTEGRATION
+Use a broker API that explicitly supports the required market data and
+order-management operations. Confirm current API availability,
+permissions, rate limits and product restrictions before implementation.
+
+======================================================================
+11. DATABASE REQUIREMENTS
+======================================================================
+
+OPTION_CONTRACTS
+- contract_id
+- instrument_token
+- underlying
+- strike_price
+- option_type
+- expiry_date
+- lot_size
+- active_status
+
+DAILY_OPTION_LEVELS
+- contract_id
+- trading_date
+- previous_session_date
+- previous_day_high
+- previous_day_low
+- previous_day_close
+- data_source
+- calculated_at
+
+STRATEGY_SIGNALS
+- signal_id
+- strategy_id
+- contract_id
+- trading_date
+- breakdown_time
+- breakdown_price
+- lowest_price_after_breakdown
+- confirmation_time
+- confirmation_open
+- confirmation_high
+- confirmation_low
+- confirmation_close
+- entry_reference_price
+- stop_loss
+- target
+- signal_status
+- invalidation_reason
+
+TRADE_ORDERS
+- order_record_id
+- signal_id
+- broker_order_id
+- order_type
+- side
+- requested_quantity
+- filled_quantity
+- average_fill_price
+- order_status
+- submitted_at
+- updated_at
+
+TRADE_EXECUTIONS
+- trade_id
+- signal_id
+- entry_order_id
+- exit_order_id
+- entry_price
+- exit_price
+- quantity
+- stop_loss
+- target
+- gross_pnl
+- charges
+- net_pnl
+- entry_time
+- exit_time
+- trade_status
+
+STRATEGY_CONFIGURATION
+- strategy_id
+- timeframe
+- risk_reward
+- max_risk
+- max_trades
+- allowed_underlyings
+- allowed_option_types
+- expiry_selection
+- liquidity_filters
+- trading_mode
+- enabled_status
+
+Store timestamps with timezone information and retain an audit trail
+for signals, configuration changes and order-state transitions.
+
+======================================================================
+12. EXCEPTION HANDLING AND SAFETY
+======================================================================
+
+The engine must handle:
+- Missing or incomplete previous-session candles.
+- Exchange holidays and special sessions.
+- Expired or inactive contracts.
+- Stale or out-of-order market data.
+- WebSocket disconnections.
+- Missing 5-minute candles.
+- Duplicate signals and duplicate orders.
+- Partial order execution.
+- Rejected or cancelled broker orders.
+- Insufficient funds.
+- Price gaps and slippage.
+- Exchange restrictions or trading halts.
+- Stop-loss or target order failures.
+- Application restart while a position is open.
+
+If market data becomes stale, suspend new entries until the feed is
+healthy. On restart, reconcile open positions and pending orders with
+the broker before allowing new trades.
+
+A protective exit failure must raise a high-priority alert and trigger
+the configured recovery procedure. Never assume an order was filled
+merely because it was submitted.
+
+======================================================================
+13. ACCEPTANCE CRITERIA
+======================================================================
+
+Test case                              Expected result
+----------------------------------------------------------------
+Option trades below PDL                Breakdown detected
+Option never trades below PDL          No breakdown signal
+Price remains below PDL                No entry
+Candle closes exactly at PDL            No confirmation
+Candle closes above PDL                 Confirmation generated
+Confirmation candle is incomplete       No confirmation
+Next candle begins                      Entry validation attempted
+Entry is above stop-loss                 Risk calculation valid
+Entry equals or is below stop-loss       Trade rejected
+Target calculation                      2 x entry-to-SL risk
+SL is reached                           Exit process initiated
+Target is reached                       Exit process initiated
+Duplicate signal                        Duplicate entry prevented
+Market data disconnects                 New entries suspended
+Missing previous-session data           Contract excluded
+Partial fill                            Position tracks filled quantity
+Broker rejects entry                    No open position assumed
+
+======================================================================
+14. BACKTESTING REQUIREMENTS
+======================================================================
+
+Before live deployment, the strategy must support historical backtesting.
+
+Recommended initial evaluation period: 6–12 months, subject to
+availability and quality of historical option-contract data.
+
+Backtest inputs:
+- Historical option contract master
+- Historical 5-minute OHLCV candles
+- Previous session option PDL
+- Contract expiry and lot-size history
+- Brokerage and transaction-cost assumptions
+- Slippage assumptions
+
+Backtest rules:
+1. Calculate PDL only from the prior completed trading session.
+2. Detect breakdown using data available at that time.
+3. Confirm only after the 5-minute candle has completed.
+4. Enter no earlier than the next candle.
+5. Use a realistic executable-price assumption.
+6. Calculate SL from the confirmation candle low.
+7. Calculate target from actual simulated entry and SL.
+8. Include brokerage, taxes, spread and slippage.
+9. Avoid look-ahead bias and survivorship bias.
+10. Handle candles where both SL and target appear to be touched.
+    Use lower-timeframe or tick data where available; otherwise apply
+    a conservative, documented assumption.
+
+Performance metrics:
+- Total breakdown events
+- Confirmed setups
+- Executed trades
+- Win rate
+- Average winning trade
+- Average losing trade
+- Profit factor
+- Net P&L after costs
+- Maximum drawdown
+- Consecutive losses
+- Average holding time
+- CE versus PE results
+- Expiry-wise results
+- Weekday-wise results
+- Performance by premium and liquidity bucket
+
+Do not enable live trading based only on a high historical win rate.
+Evaluate sample size, drawdown, costs, slippage and out-of-sample results.
+
+======================================================================
+15. FUTURE ENHANCEMENTS
+======================================================================
+
+Potential enhancements, to be tested independently:
+- VWAP confirmation
+- Relative-volume confirmation
+- EMA trend filter
+- Market structure confirmation
+- Liquidity sweep detection
+- Recovery candle body-strength scoring
+- Underlying index confirmation
+- Dynamic option selection
+- AI-based setup ranking
+- Trailing stop-loss
+- Telegram alerts
+- Automated broker execution
+
+These filters must be optional. The baseline PDL-BF strategy must remain
+testable without them so their incremental value can be measured.
+
+======================================================================
+16. FINAL STRATEGY DEFINITION
+======================================================================
+
+IDENTIFY
+    Scan eligible CE and PE option contracts and calculate each
+    contract's previous trading session low.
+
+BREAKDOWN
+    Detect when the option premium trades below its own PDL.
+
+WAIT
+    Do not enter. Monitor the same contract for recovery.
+
+CONFIRM
+    Require a fully completed 5-minute candle to close strictly above
+    that contract's PDL.
+
+ENTRY
+    Validate and attempt entry on the next 5-minute candle at the first
+    executable price.
+
+STOP-LOSS
+    Use the low of the confirmation candle.
+
+TARGET
+    Target = Entry + 2 x (Entry - Stop-loss).
+
+EXIT
+    Manage the position using actual broker fills and exit when the
+    stop-loss or target is executed.
+
+The fundamental strategy must remain:
+IDENTIFY -> BREAKDOWN -> WAIT -> RECOVERY -> CONFIRMATION ->
+NEXT-CANDLE ENTRY -> STOP-LOSS / TARGET MANAGEMENT.
+
+======================================================================
+17. IMPORTANT IMPLEMENTATION NOTES
+======================================================================
+
+A. BREAKDOWN DEPTH
+
+A very small breach of PDL may be market noise. Record:
+
+    Breakdown_Depth = PDL - Lowest_Price_After_Breakdown
+
+Make any minimum breakdown-depth threshold configurable and evaluate
+it through backtesting. Do not assume a threshold is profitable without
+evidence.
+
+B. RECOVERY CANDLE STRENGTH
+
+Record the following for analysis:
+- Candle body percentage
+- Lower-wick percentage
+- Close position within candle range
+- Volume compared with the previous five candles
+
+Initially, record these metrics without making them mandatory filters.
+
+C. ENTRY GAP PROTECTION
+
+If the next candle opens significantly above the confirmation candle
+close, the trade's risk/reward may become unattractive. Configure a
+maximum entry gap or maximum entry distance. Skip the trade if the
+limit is exceeded.
+
+D. SETUP TIMEOUT AND INVALIDATION
+
+Define configurable rules for how long a breakdown setup remains
+eligible. Also define whether a new session, a large adverse move,
+contract expiry, or another event invalidates the setup. Log the exact
+reason for every invalidation.
+
+E. CANDLE AND EXECUTION PRECISION
+
+Use exchange/broker timestamps and completed candles. Do not treat an
+in-progress candle as a confirmed candle. In live trading, the next
+candle's opening price may not be an executable fill; use actual broker
+fills for risk and target calculations.
+
+F. SAME-CANDLE STOP-LOSS AND TARGET
+
+If both stop-loss and target are touched within one historical candle,
+OHLC data alone cannot establish which happened first. Use tick or
+lower-timeframe data where possible. Otherwise use a conservative
+documented assumption.
+
+======================================================================
+18. RELEASE PLAN
+======================================================================
+
+Phase 1 – Data and Scanner
+- Contract discovery
+- Historical data retrieval
+- Per-contract PDL calculation
+- Breakdown detection
+- Scanner dashboard
+
+Phase 2 – Signal Engine
+- Recovery monitoring
+- Completed 5-minute candle confirmation
+- Next-candle entry signal
+- SL and target calculation
+- Signal audit logs
+
+Phase 3 – Paper Trading
+- Simulated order execution
+- Position and risk management
+- Alerts
+- Trade history and analytics
+
+Phase 4 – Backtesting and Validation
+- Historical replay
+- Transaction costs and slippage
+- Parameter analysis
+- Out-of-sample validation
+
+Phase 5 – Controlled Live Deployment
+- Broker integration
+- Small configured risk limits
+- Order reconciliation
+- Emergency disable / kill switch
+- Monitoring and operational alerts
+
+Live trading should be enabled only after paper trading, backtesting,
+broker integration testing and risk-control validation.
+
+======================================================================
+END OF DOCUMENT
+======================================================================
