@@ -5,6 +5,7 @@ import { journalCsv } from "../../../../../services/strategy/src/pdl-bf/pdl-bf-j
 import { configurePdlBfRunner, lastPdlBfScanAt, pdlBfConfigNow, pdlBfDashboard, pdlBfJournalRows, runPdlBf, setPdlBfConfig, type ChainRow } from "../../../lib/pdl-bf/runner";
 import { ensureVwapAutoTrader, vwapAutoTraderStatus } from "../../../lib/vwap-auto-trader";
 import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
+import { marketOpenIst } from "../../../../../adapters/groww/src/groww-adapter";
 
 /**
  * PDL-BF (Previous Day Low Breakdown Failure) dashboard API.
@@ -16,6 +17,7 @@ import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
  * Auto-execution itself is switched on with POST /api/algo-trading {action:"AUTO_TRADER", strategy:"PDL_BF"}.
  */
 const SCAN_EVERY_MS = 60_000;
+const scanning = new Set<string>();
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -27,11 +29,17 @@ export async function GET(request: Request) {
     return new NextResponse(csv, { headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="pdl-bf-journal-${new Date().toISOString().slice(0, 10)}.csv"` } });
   }
   // Keep the scanner fresh while someone is looking, even when auto-execution is off (read-only).
+  // The scan runs in the BACKGROUND and only in market hours: the page gets the last results at once
+  // instead of waiting for the option chain and every contract's candles.
   const auto = vwapAutoTraderStatus();
   const autoRunning = auto.enabled && auto.strategy === "PDL_BF";
-  const underlyings = [...new Set([...(autoRunning ? auto.indices : []), ...pdlBfConfigNow().underlyings])];
-  if (url.searchParams.get("scan") !== "0") {
-    await Promise.all(underlyings.filter((index) => !(autoRunning && auto.indices.includes(index)) && Date.now() - (lastPdlBfScanAt(index) ?? 0) > SCAN_EVERY_MS).map((index) => runPdlBf(index, { place: false }).catch(() => null)));
+  if (url.searchParams.get("scan") !== "0" && marketOpenIst()) {
+    for (const index of pdlBfConfigNow().underlyings) {
+      if (autoRunning && auto.indices.includes(index)) continue; // the auto-trader already scans it every minute
+      if (Date.now() - (lastPdlBfScanAt(index) ?? 0) <= SCAN_EVERY_MS || scanning.has(index)) continue;
+      scanning.add(index);
+      void runPdlBf(index, { place: false }).catch(() => null).finally(() => scanning.delete(index));
+    }
   }
   return NextResponse.json({ ...(await pdlBfDashboard()), autoTrader: auto });
 }

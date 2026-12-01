@@ -81,7 +81,9 @@ async function hydrateFromFirestore() {
     const remoteOrders = await getActiveOrdersFromFirestore();
     if (remoteOrders.length > 0) {
       // Real-money positions are owned by /api/live-orders; the paper book must never touch them.
-      paperOrders = remoteOrders.filter((order) => order.mode !== "ALGO_LIVE");
+      // Smart Scalper legs are managed and shown by the scalper desk (the page drops them), so they
+      // are not loaded here: each one would cost a live quote on every refresh.
+      paperOrders = remoteOrders.filter((order) => order.mode !== "ALGO_LIVE" && order.strategy !== "SMART_SCALPER");
     }
     firestoreHydrated = true;
   } catch (err) {

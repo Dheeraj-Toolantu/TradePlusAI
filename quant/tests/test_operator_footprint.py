@@ -119,7 +119,7 @@ class EngineIntegrationTests(unittest.TestCase):
         return {
             "symbol": "NIFTY", "spot": spot, "candles": candles, "now": "2026-09-28T11:45:00+05:30", "expiry": "2026-09-30", "lot_size": 65,
             "chain": chain_rows(strike_spot, pe_oi_boost=30, pe_ltp_shift=-4), "baseline_chain": chain_rows(strike_spot), "baseline_spot": spot - 20, "baseline_age_seconds": 300,
-            "vix": {"value": 13.5, "percent": -1.0}, "macro": macro,
+            "vix": {"value": 13.5, "percent": -1.0}, "macro": macro, "include_operator": True,
         }
 
     def test_operator_section_is_emitted_and_json_safe(self):
@@ -135,6 +135,11 @@ class EngineIntegrationTests(unittest.TestCase):
         probabilities = [gap["probability"] for gap in operator["fvg_fill"]["gaps"]]
         self.assertEqual(probabilities, sorted(probabilities, reverse=True))
         json.dumps(result, allow_nan=False)
+
+    def test_operator_section_is_skipped_unless_requested(self):
+        payload = self.payload(1)
+        payload.pop("include_operator")
+        self.assertIsNone(analyze_market(payload)["operator"])
 
     def test_works_without_macro(self):
         result = analyze_market(self.payload(1))

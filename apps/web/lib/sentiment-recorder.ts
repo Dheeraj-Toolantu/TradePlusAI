@@ -11,15 +11,19 @@ import { marketOpenIst } from "../../../adapters/groww/src/groww-adapter";
  * the Sentiment history panel stayed empty. The web app now records on its own, every minute from
  * boot (instrumentation.ts). The API server's POST still works and is harmless: both go through
  * the same in-process recorder, which saves one snapshot per 5-minute slot plus one per reversal.
- * SENTIMENT_RECORDER=off turns both off (e.g. when an external scheduler calls the POST).
+ * Recording is OFF by default (it ran a full index + commodity sentiment scan every minute and
+ * saved a snapshot every 5 minutes, slowing the algo trading page): set SENTIMENT_RECORDER=on to
+ * turn it back on. The 3-minute OI sampler (OI analysis page, NIFTY Sniper) is separate and stays on;
+ * OI_SAMPLER=off turns that off.
  */
+export const sentimentRecorderEnabled = () => process.env.SENTIMENT_RECORDER === "on";
 export const SENTIMENT_RECORD_MS = Math.max(30_000, Number(process.env.SENTIMENT_RECORD_MS) || 60_000);
 export const OI_SAMPLE_MS = Math.max(60_000, Number(process.env.OI_SAMPLE_MS) || OI_SAMPLE_MINUTES * 60_000);
 const holder = globalThis as typeof globalThis & { __tradepulseSentimentRecorderTimer?: ReturnType<typeof setInterval> | null; __tradepulseOiSampler?: ReturnType<typeof setInterval> | null };
 
 /** OI moves only while the market trades: sample every 3 minutes in market hours, on the clock. */
 export function ensureOiSampler(): boolean {
-  if (process.env.SENTIMENT_RECORDER === "off" || holder.__tradepulseOiSampler) return false;
+  if (process.env.OI_SAMPLER === "off" || holder.__tradepulseOiSampler) return false;
   const tick = () => {
     if (!marketOpenIst()) return;
     sampleOi().catch((error: unknown) => console.warn(`OI sample: ${error instanceof Error ? error.message : "failed"}`));
@@ -43,7 +47,7 @@ export async function recordLatestSentiment(): Promise<RecordResult> {
 }
 
 export function ensureSentimentRecorder(): boolean {
-  if (process.env.SENTIMENT_RECORDER === "off" || holder.__tradepulseSentimentRecorderTimer) return false;
+  if (!sentimentRecorderEnabled() || holder.__tradepulseSentimentRecorderTimer) return false;
   const tick = () => {
     recordLatestSentiment()
       .then((result) => { if (result.recorded) console.log(`Sentiment history: saved ${result.snapshotId} (${result.reasons.join(", ")})`); })
@@ -52,6 +56,5 @@ export function ensureSentimentRecorder(): boolean {
   holder.__tradepulseSentimentRecorderTimer = setInterval(tick, SENTIMENT_RECORD_MS);
   holder.__tradepulseSentimentRecorderTimer.unref?.();
   setTimeout(tick, 10_000).unref?.(); // let the server finish starting first
-  ensureOiSampler();
   return true;
 }

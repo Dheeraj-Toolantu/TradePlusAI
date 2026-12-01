@@ -7,7 +7,6 @@ import { WhenVisible } from "../../components/when-visible";
 import { entryWindowLabel, isCommodity, squareOffLabel, underlyingName } from "../../lib/underlyings";
 import { formatMarketCalculationValue, getOrderExitState } from "../../lib/option-chain-state";
 import type { TradePlan } from "../../components/market-intel/market-intel-panel";
-import type { NextDaySetup } from "../../components/execution/next-day-panel";
 import type { ChartBar, ChartLevel, RiskRewardBox } from "../../components/scalper/premium-chart";
 import type { SignalStrategy, VwapScalpSignal } from "../../components/scalper/scalper-desk";
 import type { LivePositionView } from "../../components/scalper/live-position-card";
@@ -25,7 +24,6 @@ const MarketIntelPanel = dynamic(() => import("../../components/market-intel/mar
 const HedgeStrategyPanel = dynamic(() => import("../../components/market-intel/hedge-strategy-panel").then((module) => module.HedgeStrategyPanel), { ssr: false });
 const AIMonitoringPanel = dynamic(() => import("../../components/ai/ai-monitoring-panel").then((module) => module.AIMonitoringPanel), { ssr: false });
 const LiveOrderDialog = dynamic(() => import("../../components/live/live-order-dialog").then((module) => module.LiveOrderDialog), { ssr: false });
-const NextDayPanel = dynamic(() => import("../../components/execution/next-day-panel").then((module) => module.NextDayPanel), { ssr: false });
 const ScalperDesk = dynamic(() => import("../../components/scalper/scalper-desk").then((module) => module.ScalperDesk), { ssr: false, loading: () => <div className="algo-empty">Loading scalper…</div> });
 const PdlBfPanel = dynamic(() => import("../../components/execution/pdl-bf-panel").then((module) => module.PdlBfPanel), { ssr: false });
 const SniperPanel = dynamic(() => import("../../components/execution/sniper-panel").then((module) => module.SniperPanel), { ssr: false });
@@ -78,7 +76,6 @@ type OptionCandidate = { symbol: string; contract: "CALL" | "PUT"; expiry: strin
 type Contract = { symbol: string; growwSymbol: string; type: "CE" | "PE"; expiry?: string; strike?: number; lotSize: number; tickSize?: number; freezeQuantity?: number; active?: boolean };
 type SearchResult = Contract & { exchange?: string };
 type RiskReward = "1:1" | "1:2";
-type NextDayPlan = NonNullable<NextDaySetup["plans"]>[number];
 type LiveAuto = { serverEnabled: boolean; armed: { strategy: string; lots: number; armedAt: string; date: string } | null; maxLotsPerOrder: number };
 type LiveStatus = { enabled: boolean; disabledReasons: string[]; auto?: LiveAuto; limits?: { maxDailyLoss: number; maxTradesPerDay: number; maxLotsPerOrder: number; maxOrderValue: number; maxOpenPositions: number; minRewardRisk: number }; today?: { tradesToday: number; realizedPnl: number; openRisk: number; lossBudgetLeft: number }; positions: Order[]; monitor?: { running: boolean; lastTickAt: string | null; lastError: string | null } };
 type Tab = "LIVE" | "PAPER" | "HISTORY" | "LOGS";
@@ -99,6 +96,8 @@ const SCALPER_SETTINGS_KEY = "tradepulse.scalper.settings";
 const STRATEGY_PREFS_KEY = "tradepulse.scalp.prefs";
 type AutoTrader = ReturnType<typeof vwapAutoTraderStatus>;
 type ScalperLimits = { maxTrades?: number; maxLossPerTrade?: number; maxDailyLoss?: number; lots?: number; minRiskReward?: number; mode?: string; maxHoldMinutes?: number; sniperLots?: number; sniperSizing?: string; sniperSetups?: string; sniperEntryRule?: string };
+/** The desk limits the strategy analysis is sized with (only these change the /api/algo-trading read). */
+const limitsKey = (limits: ScalperLimits) => JSON.stringify([limits.maxLossPerTrade, limits.lots, limits.sniperLots, limits.sniperSizing, limits.sniperSetups, limits.sniperEntryRule].map((value) => value ?? null));
 function readLocal<T>(key: string, fallback: T): T {
   try { const raw = window.localStorage.getItem(key); return raw ? { ...fallback, ...JSON.parse(raw) } : fallback; } catch { return fallback; }
 }
@@ -194,12 +193,14 @@ export default function ExecutionPage() {
   const spot = candles.at(-1)?.close ?? quotes[symbol] ?? 0;
 
   // ---- data loading -------------------------------------------------------------------
+  const analysedLimits = useRef<string | null>(null);
   const refresh = useCallback(async (quiet = false) => {
     if (!quiet) setBusy(true);
     const version = mutationVersion.current;
     try {
       // The scalper sizes to the Smart Scalper desk's own limits (max loss per trade, lots).
       const limits = readLocal<ScalperLimits>(SCALPER_SETTINGS_KEY, {});
+      analysedLimits.current = limitsKey(limits);
       const data = await fetch(`/api/algo-trading?symbol=${symbol}&provider=groww&strategy=${strategy.id}&rr=${encodeURIComponent(riskReward)}${limits.maxLossPerTrade ? `&maxLoss=${limits.maxLossPerTrade}` : ""}${limits.lots ? `&lots=${limits.lots}` : ""}${limits.sniperLots ? `&sniperLots=${limits.sniperLots}` : ""}${limits.sniperSizing ? `&sniperSizing=${limits.sniperSizing}` : ""}${limits.sniperSetups ? `&sniperSetups=${limits.sniperSetups}` : ""}${limits.sniperEntryRule ? `&sniperEntryRule=${limits.sniperEntryRule}` : ""}`, { cache: "no-store" }).then((response) => response.json());
       setAnalysis(data.analysis ?? null);
       if (data.autoTrader) setAutoTrader(data.autoTrader as AutoTrader);
@@ -583,23 +584,6 @@ export default function ExecutionPage() {
   }), [analysis, autoEnabled, live?.enabled, safety.killSwitch, safety.safeMode, symbol]);
   const sessionLabelRef = useRef("--");
 
-  // The engine has already chosen the strike and the premium entry, stop, trail and target.
-  // A next-day plan is a manual ticket: its premium is an estimate until the market opens.
-  const loadNextDayPlan = useCallback((plan: NextDayPlan, setup: NextDaySetup) => {
-    if (!plan.contract || !plan.premium) return;
-    const picked = plan.contract;
-    const row = chainRef.current.find((item) => norm(item.symbol) === norm(picked.symbol));
-    setContract({ symbol: picked.symbol, growwSymbol: picked.symbol, type: picked.type, expiry: picked.expiry ?? row?.expiry, strike: picked.strike, lotSize: Number(picked.lot_size) > 0 ? Number(picked.lot_size) : row?.lotSize || FALLBACK_LOT[setup.symbol] || 1, tickSize: row?.tickSize, freezeQuantity: row?.freezeQuantity });
-    setLots(1);
-    setStopLoss(String(plan.premium.stop_loss));
-    setTarget(String(plan.premium.target));
-    setTrailing(String(plan.premium.trailing_distance));
-    setTicketSource(`Next-day ${plan.role.toLowerCase()}`);
-    setTicketOrigin("MANUAL");
-    setMessage(`Next-day plan loaded: BUY ${picked.symbol} only after ${setup.symbol} trades ${plan.option_type === "CE" ? "above" : "below"} ${money(plan.index.trigger)} after 9:30 · est. entry ₹${plan.premium.entry} · SL ₹${plan.premium.stop_loss} · trail ₹${plan.premium.trailing_distance} · target ₹${plan.premium.target}. Re-check the stop and target against the live premium.`);
-    document.getElementById("order-ticket")?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, []);
-
   const loadStrategySetup = useCallback(() => {
     const setup = analysis?.setup;
     if (!setup?.contract || analysis?.pipeline?.decision !== "CONFIRMED") return;
@@ -671,7 +655,9 @@ export default function ExecutionPage() {
   const autoOnRef = useRef(autoOn);
   autoOnRef.current = autoOn;
   const onDeskSettings = useCallback(async (settings: ScalperLimits) => {
-    void refresh(true);
+    // The desk reports its settings on mount too: re-run the (heavy) strategy analysis only when the
+    // limits it is sized with actually changed.
+    if (limitsKey(settings) !== analysedLimits.current) void refresh(true);
     if (!autoOnRef.current) return;
     try {
       const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "AUTO_TRADER", underlying: symbol, enabled: true, riskReward, strategy: strategyId, settings }) });
@@ -882,7 +868,6 @@ export default function ExecutionPage() {
         <WhenVisible><HedgeStrategyPanel symbol={symbol} onSymbolChange={switchIndex} vix={quotes["INDIA VIX"] ?? null} trend={strategyTrend} /></WhenVisible>
         <AIMonitoringPanel symbol={symbol} strategyId={strategy.id} buildContext={aiContext} onLoadAdvice={loadAdvice} />
 
-        <WhenVisible minHeight={160}><NextDayPanel symbol={symbol} onSymbolChange={switchIndex} onUsePlan={loadNextDayPlan} /></WhenVisible>
 
         <div className="exec-grid">
           <article className="mi-card exec-strategy">
