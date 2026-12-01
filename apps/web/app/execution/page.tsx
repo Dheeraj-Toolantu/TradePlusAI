@@ -130,6 +130,8 @@ export default function ExecutionPage() {
   const [strategyId, setStrategyId] = useState<SignalStrategy>("VWAP_EMA_SCALP");
   const strategy = STRATEGIES[strategyId];
   const sniperSelected = strategyId === "NIFTY_SNIPER";
+  // PDL-BF lives in the same strategy card: choosing it shows the PDL-BF desk there instead of the V5 read.
+  const [pdlBfView, setPdlBfView] = useState(false);
   const [scalperRefresh, setScalperRefresh] = useState(0);
   // Server-side auto-execution of the VWAP-EMA scalper (runs with or without this page open).
   const [autoTrader, setAutoTrader] = useState<AutoTrader | null>(null);
@@ -137,11 +139,12 @@ export default function ExecutionPage() {
   const [premiumBars, setPremiumBars] = useState<ChartBar[]>([]);
   const attemptedSetups = useRef(new Set<string>());
   useEffect(() => {
-    const prefs = readLocal(STRATEGY_PREFS_KEY, { riskReward: "1:2" as RiskReward, strategy: "VWAP_EMA_SCALP" as SignalStrategy });
+    const prefs = readLocal(STRATEGY_PREFS_KEY, { riskReward: "1:2" as RiskReward, strategy: "VWAP_EMA_SCALP" as SignalStrategy, view: "PDL_BF" as string });
+    setPdlBfView(prefs.view !== "V5");
     setRiskReward(prefs.riskReward === "1:1" ? "1:1" : "1:2");
     if (prefs.strategy === "NIFTY_SNIPER") { setStrategyId("NIFTY_SNIPER"); setSymbol("NIFTY"); }
   }, []);
-  useEffect(() => { try { window.localStorage.setItem(STRATEGY_PREFS_KEY, JSON.stringify({ riskReward, strategy: strategyId })); } catch { /* per-viewer convenience */ } }, [riskReward, strategyId]);
+  useEffect(() => { try { window.localStorage.setItem(STRATEGY_PREFS_KEY, JSON.stringify({ riskReward, strategy: strategyId, view: pdlBfView ? "PDL_BF" : "V5" })); } catch { /* per-viewer convenience */ } }, [pdlBfView, riskReward, strategyId]);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [paperOrders, setPaperOrders] = useState<Order[]>([]);
   // Smart Scalper positions on every index (auto-executed or placed from the desk), read from the
@@ -862,8 +865,6 @@ export default function ExecutionPage() {
 
       <div className="exec-content">
         <p className="exec-message" role="status">{message}</p>
-        {/* PDL-BF is the default auto-trading strategy: its own desk comes first. */}
-        <PdlBfPanel />
         <MarketIntelPanel symbol={symbol} onSymbolChange={switchIndex} onUsePlan={loadPlan} />
         <WhenVisible><HedgeStrategyPanel symbol={symbol} onSymbolChange={switchIndex} vix={quotes["INDIA VIX"] ?? null} trend={strategyTrend} /></WhenVisible>
         <AIMonitoringPanel symbol={symbol} strategyId={strategy.id} buildContext={aiContext} onLoadAdvice={loadAdvice} />
@@ -872,17 +873,23 @@ export default function ExecutionPage() {
         <div className="exec-grid">
           <article className="mi-card exec-strategy">
             <div className="algo-panel-head">
-              <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>
+              {pdlBfView
+                ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · 1:2</span><h2>PDL-BF · Previous Day Low Breakdown Failure</h2></div>
+                : <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>}
               <div className="exec-strategy-controls">
-                <select aria-label="Strategy" value={strategyId} onChange={(event) => selectStrategy(event.target.value as SignalStrategy)} title="The strategy this page analyses and the Scalper trades">
+                <select aria-label="Strategy" value={pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") { setPdlBfView(true); setMessage("PDL-BF selected: the default auto-trading strategy. Turn an index on to let the server place confirmed setups (paper)."); } else { setPdlBfView(false); selectStrategy(next as SignalStrategy); } }} title="The strategy this card shows; VWAP-EMA and NIFTY Sniper are also what the Scalper trades">
+                  <option value="PDL_BF">Strategy: PDL-BF (Previous Day Low Breakdown Failure)</option>
                   <option value="VWAP_EMA_SCALP">Strategy: VWAP-EMA Scalper</option>
                   <option value="NIFTY_SNIPER">Strategy: NIFTY Sniper AI</option>
                 </select>
+                {pdlBfView ? null : <>
                 {!sniperSelected ? <select aria-label="Risk reward" value={riskReward} onChange={(event) => setRiskReward(event.target.value as RiskReward)} title="Target as a multiple of the stop distance on the index; the premium target follows from delta and gamma">{RR_CHOICES.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select> : null}
                 <button type="button" className="exec-auto-place" onClick={() => document.querySelector(".scalper")?.scrollIntoView({ behavior: "smooth", block: "start" })} title={`Automatic placing runs on the Scalper: Strategy ${strategy.name}, Engine on, Trade Automatic`}>Auto-trade on the Scalper ↓</button>
                 <button type="button" onClick={() => void refresh()} disabled={busy}>{busy ? "…" : "Refresh"}</button>
+                </>}
               </div>
             </div>
+            {pdlBfView ? <PdlBfPanel embedded /> : <>
             <p className="mi-note">{strategy.description}</p>
             {isCommodity(symbol) ? <p className="mi-note"><b>{underlyingName(symbol)} · MCX options on futures.</b> Contracts, lot and tick sizes come from Groww&apos;s instrument list; the chart and VWAP read the nearest future. Entries {entryWindowLabel(symbol)}, square-off {squareOffLabel(symbol)} IST. India VIX does not apply (that criterion and gate are off), premiums refresh with the option chain rather than tick by tick, and charges use the NSE schedule as an approximation.</p> : null}
             {sniperSelected && symbol !== "NIFTY" ? <p className="warning">NIFTY Sniper AI trades NIFTY only (v1). <button type="button" onClick={() => switchIndex("NIFTY")}>Switch to NIFTY</button></p> : null}
@@ -960,6 +967,7 @@ export default function ExecutionPage() {
                 <span>Gap day <b>{calc(analysis?.calculations?.gap?.status)}</b></span>{analysis?.session && "expiry_day" in analysis.session && (analysis.session as { expiry_day?: boolean }).expiry_day ? <span>Expiry day <b className="warning">gamma is high: the premium stop and target move fast</b></span> : null}
               </div>
             </details> : null}
+            </>}
           </article>
 
           <article className="mi-card exec-ticket" id="order-ticket">
