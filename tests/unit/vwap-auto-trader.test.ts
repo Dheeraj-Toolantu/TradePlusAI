@@ -58,7 +58,7 @@ describe("server-side auto-execution", () => {
     const h = harness();
     expect(await vwapAutoTraderTick()).toEqual({ skipped: "off" });
     expect(h.place).not.toHaveBeenCalled();
-    const status = await setVwapAutoTrader({ index: "nifty", enabled: true, riskReward: "1:2" });
+    const status = await setVwapAutoTrader({ index: "nifty", enabled: true, riskReward: "1:2", strategy: "VWAP_EMA_SCALP" });
     expect(status).toMatchObject({ enabled: true, indices: ["NIFTY"], riskReward: "1:2" });
     expect(h.saved()).toMatchObject({ enabled: true, indices: ["NIFTY"] });
     await vwapAutoTraderTick();
@@ -69,8 +69,8 @@ describe("server-side auto-execution", () => {
   it("places a confirmed setup, then waits while that trade is open and resumes after it exits", async () => {
     const position = { label: "NIFTY26N1024800CE", underlying: "NIFTY", entry: 121.25, stop: 113.7, target: 136.35, trail: { stage: "INITIAL" } } as unknown as PositionView;
     const h = harness({ place: vi.fn(async () => ({ status: 200, body: { placed: true, summary: "SCALP placed: BUY NIFTY26N1024800CE", position } })) });
-    await setVwapAutoTrader({ index: "NIFTY", enabled: true });
-    await setVwapAutoTrader({ index: "BANKNIFTY", enabled: true });
+    await setVwapAutoTrader({ index: "NIFTY", enabled: true, strategy: "VWAP_EMA_SCALP" });
+    await setVwapAutoTrader({ index: "BANKNIFTY", enabled: true, strategy: "VWAP_EMA_SCALP" });
     expect(await vwapAutoTraderTick()).toEqual({ placed: "NIFTY" }); // one trade: BANKNIFTY is not tried
     expect(h.deps.place).toHaveBeenCalledTimes(1);
     expect(vwapAutoTraderStatus().lastPlacedAt).not.toBeNull();
@@ -86,7 +86,7 @@ describe("server-side auto-execution", () => {
 
   it("never enters outside 09:15-15:15 IST or on weekends", async () => {
     const late = harness({}, "15:16");
-    await setVwapAutoTrader({ index: "NIFTY", enabled: true });
+    await setVwapAutoTrader({ index: "NIFTY", enabled: true, strategy: "VWAP_EMA_SCALP" });
     expect(await vwapAutoTraderTick()).toEqual({ skipped: "hours" });
     expect(late.place).not.toHaveBeenCalled();
   });
@@ -95,7 +95,7 @@ describe("server-side auto-execution", () => {
     harness({ load: async () => ({ enabled: true, indices: ["SENSEX", "BOGUS"], riskReward: "1:1", settings: { lots: 2 } }) });
     expect(await vwapAutoTraderTick()).toEqual({ placed: null });
     expect(vwapAutoTraderStatus()).toMatchObject({ enabled: true, indices: ["SENSEX"], riskReward: "1:1" });
-    expect(await setVwapAutoTrader({ index: "SENSEX", enabled: false })).toMatchObject({ enabled: false, indices: [] });
-    await expect(setVwapAutoTrader({ index: "RELIANCE", enabled: true })).rejects.toThrow(/CRUDEOIL and GOLD options/);
+    expect(await setVwapAutoTrader({ index: "SENSEX", enabled: false, strategy: "VWAP_EMA_SCALP" })).toMatchObject({ enabled: false, indices: [] });
+    await expect(setVwapAutoTrader({ index: "RELIANCE", enabled: true, strategy: "VWAP_EMA_SCALP" })).rejects.toThrow(/CRUDEOIL and GOLD options/);
   });
 });

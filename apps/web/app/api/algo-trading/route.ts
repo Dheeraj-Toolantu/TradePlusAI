@@ -10,8 +10,9 @@ import { getMarketIntel, isIntelSymbol, istDate } from "../../../lib/market-inte
 import { DAILY_RISK_RULES, evaluateDailyRisk } from "../../../lib/daily-risk";
 import { getScalper } from "../../../lib/scalper-instance";
 import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
-import { ensureVwapAutoTrader, setVwapAutoTrader, vwapAutoTraderStatus } from "../../../lib/vwap-auto-trader";
+import { ensureVwapAutoTrader, setVwapAutoTrader, vwapAutoTraderStatus, type AutoStrategy } from "../../../lib/vwap-auto-trader";
 import { journalSniper } from "../../../lib/sniper-journal";
+import { configurePdlBfRunner, runPdlBf } from "../../../lib/pdl-bf/runner";
 import { storedStrikeSamples } from "../../../lib/oi-strike-samples";
 import { readLiveConfig } from "../../../lib/live/config";
 import { liveAutoArm } from "../../../lib/live/auto-arm";
@@ -377,7 +378,7 @@ export async function POST(request: Request) {
     // Switch server-side auto-execution of the VWAP-EMA scalper on or off for one index.
     ensureVwapAutoTrader(new URL(request.url).origin);
     try {
-      const status = await setVwapAutoTrader({ index: String(body.underlying ?? body.symbol ?? ""), enabled: body.enabled === true, riskReward: rrOf(body.riskReward), settings: body.settings && typeof body.settings === "object" ? body.settings as Partial<ScalperSettings> : undefined, strategy: body.strategy === undefined ? undefined : strategyOf(body.strategy) });
+      const status = await setVwapAutoTrader({ index: String(body.underlying ?? body.symbol ?? ""), enabled: body.enabled === true, riskReward: rrOf(body.riskReward), settings: body.settings && typeof body.settings === "object" ? body.settings as Partial<ScalperSettings> : undefined, strategy: body.strategy === undefined ? undefined : String(body.strategy).toUpperCase() as AutoStrategy });
       return NextResponse.json({ autoTrader: status });
     } catch (error) {
       return NextResponse.json({ error: error instanceof Error ? error.message : "Auto-trader update failed" }, { status: 400 });
@@ -550,6 +551,13 @@ type ScalpSetup = {
  */
 async function placeOnScalper(body: RecordValue, origin: string) {
   const underlying = String(body.underlying ?? body.symbol ?? "").toUpperCase();
+  if (String(body.strategy ?? "").toUpperCase() === "PDL_BF") {
+    // PDL-BF scans the index's own option contracts (each with its own previous-day low) and places a
+    // confirmed breakdown failure on the paper Smart Scalper at the next 5-minute candle.
+    configurePdlBfRunner({ origin });
+    const result = await runPdlBf(underlying, { place: true });
+    return NextResponse.json({ ...result, strategy: "PDL_BF" }, { status: result.placed || result.waiting ? 200 : result.blockedByOpenTrade ? 409 : 403 });
+  }
   const strategy = strategyOf(body.strategy);
   const sniper = strategy === SNIPER;
   if (indexError(strategy, underlying)) return NextResponse.json({ placed: false, error: indexError(strategy, underlying) }, { status: 400 });

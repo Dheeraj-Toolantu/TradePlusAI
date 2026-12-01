@@ -460,3 +460,24 @@
 .scalper-money-trail > label { display: grid; gap: 2px; color: var(--muted); font-size: 10px; }
 .scalper-money-trail input[type="number"] { width: 90px; padding: 3px 6px; color: var(--text); border: 1px solid #2d3b40; border-radius: 4px; background: #111a1d; }
 .scalper-money-trail small { width: 100%; color: var(--muted); font-size: 10px; }
+
+/* PDL-BF desk (default strategy) */
+.pdl-bf { display: grid; gap: 8px; margin-bottom: 12px; }
+.pdl-bf-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.pdl-bf-head > div:first-child { flex: 1 1 420px; min-width: 0; }
+.pdl-bf-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; max-width: 520px; }
+.pdl-bf-auto small { flex-basis: 100%; }
+.pdl-bf-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pdl-bf-tabs button, .pdl-bf-tabs select, .pdl-bf-config button { padding: 4px 10px; border: 1px solid #1b3c4a; border-radius: 6px; background: #0c2633; color: #dfe8ea; font-size: 12px; cursor: pointer; }
+.pdl-bf-tabs button.on { border-color: #30d4ca; color: #30d4ca; }
+.pdl-bf-tabs button:disabled, .pdl-bf-config button:disabled { opacity: .5; cursor: default; }
+.pdl-bf-spacer { flex: 1; }
+.pdl-bf-config { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 8px; border: 1px solid #1b3c4a; border-radius: 6px; }
+.pdl-bf-config label { display: grid; gap: 3px; font-size: 11px; color: #8a9ba0; }
+.pdl-bf-config input, .pdl-bf-config select { padding: 4px 6px; border: 1px solid #1b3c4a; border-radius: 4px; background: #061620; color: #dfe8ea; font-size: 12px; min-width: 0; }
+.pdl-bf-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.pdl-bf-table th, .pdl-bf-table td { padding: 4px 6px; border-bottom: 1px solid #12303c; text-align: left; white-space: nowrap; }
+.pdl-bf-table th { color: #8a9ba0; font-weight: 500; }
+.pdl-bf-table td.pdl-bf-note { white-space: normal; min-width: 220px; color: #8a9ba0; }
+.pdl-bf-alerts { margin: 0; padding: 0 0 0 16px; max-height: 320px; overflow: auto; font-size: 12px; display: grid; gap: 4px; }
+.pdl-bf-backtest ul { margin: 4px 0 0; padding-left: 16px; }

@@ -88,7 +88,7 @@ describe("auto-trader keeps each underlying inside its own session", () => {
     const place = vi.fn(async () => ({ status: 403, body: { placed: false, error: "V5 no-trade gate: the scalp is not confirmed on the server.", reasons: ["RETEST_NOT_CONFIRMED"] } as Record<string, unknown> }));
     const deps: AutoTraderDeps = { place, openTrade: async () => null as PositionView | null, now: () => new Date("2026-11-17T20:30:00+05:30").getTime(), load: async () => saved, save: async (config) => { saved = structuredClone(config); } };
     ensureVwapAutoTrader("http://test", deps);
-    for (const index of ["NIFTY", "CRUDEOIL", "GOLD"]) await setVwapAutoTrader({ index, enabled: true });
+    for (const index of ["NIFTY", "CRUDEOIL", "GOLD"]) await setVwapAutoTrader({ index, enabled: true, strategy: "VWAP_EMA_SCALP" });
     await vwapAutoTraderTick();
     expect(place.mock.calls.map((call) => (call as unknown as [{ underlying: string }])[0].underlying)).toEqual(["CRUDEOIL", "GOLD"]);
     expect(vwapAutoTraderStatus().lastByIndex.NIFTY.text).toMatch(/09:15-15:15 IST/);

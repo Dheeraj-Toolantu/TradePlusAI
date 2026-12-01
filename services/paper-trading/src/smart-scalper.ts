@@ -122,7 +122,7 @@ export type ScalperPlan = {
   };
 };
 /** Systematic trailing rules: the VWAP-EMA scalper's R-based trail, NIFTY Sniper AI's premium-multiple trail. */
-export type TrailRule = "VWAP_EMA" | "SNIPER";
+export type TrailRule = "VWAP_EMA" | "SNIPER" | "PDL_BF";
 /** Trend strength on the confirmation candle that triggered a VWAP-EMA entry. */
 export type EntrySignal = { adx: number; plusDi: number; minusDi: number; rising: boolean | null; triggerTime: string | null };
 export type ScalperDecision = {
@@ -211,7 +211,14 @@ export type TrailStage = "INITIAL" | "BREAKEVEN" | "LOCKED" | "TRAILING";
 
 /** The VWAP-EMA scalper's staged trail, in units of the initial premium risk R (see scalper-trail). */
 export { SNIPER_TRAIL, VWAP_EMA_TRAIL, sniperTrail };
-export const trailLabel = (rule: TrailRule | undefined) => (rule === "SNIPER" ? "NIFTY Sniper" : rule === "VWAP_EMA" ? "VWAP-EMA" : "");
+export const trailLabel = (rule: TrailRule | undefined) => (rule === "SNIPER" ? "NIFTY Sniper" : rule === "VWAP_EMA" ? "VWAP-EMA" : rule === "PDL_BF" ? "PDL-BF" : "");
+/** PDL-BF keeps its stop (confirmation candle low) and its 1:2 target fixed: it exits only at one of them (or the square-off / max loss). */
+const fixedLevels = (position: { trail?: { rule: TrailRule } }) => position.trail?.rule === "PDL_BF";
+
+/** Exit listeners (e.g. the PDL-BF trade journal): called with every closed position or booked slice. */
+type ExitListener = (position: PositionView) => void;
+const exitListeners = ((globalThis as typeof globalThis & { __tradepulseScalperExitListeners?: Set<ExitListener> }).__tradepulseScalperExitListeners ??= new Set<ExitListener>());
+export function onScalperExit(listener: ExitListener) { exitListeners.add(listener); return () => { exitListeners.delete(listener); }; }
 
 /**
  * Next stop for a VWAP-EMA scalp. R = entry − initial stop (premium). At +0.5R the stop goes to
@@ -621,7 +628,7 @@ export class SmartScalper {
       const single = orders.length === 1 ? orders[0] : undefined;
       const kind = /HEDGE/.test(orders[0].strategyName ?? "") ? "HEDGE" : /SCALP/.test(orders[0].strategyName ?? "") ? "SCALP" : "MANUAL";
       const stop = single?.stopLoss ?? null;
-      const trail = (single?.trailRule === "VWAP_EMA" || single?.trailRule === "SNIPER") && single.initialStopLoss !== undefined
+      const trail = (single?.trailRule === "VWAP_EMA" || single?.trailRule === "SNIPER" || single?.trailRule === "PDL_BF") && single.initialStopLoss !== undefined
         ? { rule: single.trailRule as TrailRule, risk: round2(entry - single.initialStopLoss), costPerUnit: Number(single.trailCostPerUnit ?? 0), stage: (["INITIAL", "BREAKEVEN", "LOCKED", "TRAILING"].includes(String(single.trailStage)) ? single.trailStage : "INITIAL") as TrailStage }
         : undefined;
       const initialRisk = trail ? trail.risk : stop !== null ? entry - stop : null;
@@ -820,6 +827,8 @@ export class SmartScalper {
         const stressedLot = plannedLot + r.stopGap * lot;
         const lots = r.fixedLots && r.fixedLots >= 1 ? Math.floor(r.fixedLots) : Math.min(plan.lots, Math.floor(settings.maxLossPerTrade / stressedLot));
         if (r.fixedLots) maxLoss = Math.max(settings.maxLossPerTrade, Math.round(stressedLot * lots * 1.25));
+        // PDL-BF exits at its own stop: the hard ₹ exit only backs it up (a gap through the stop), whatever the desk's limit.
+        if (plan.trail?.rule === "PDL_BF" && lots >= 1) maxLoss = Math.round(stressedLot * lots * 1.5);
         if (lots < 1) return { ...this.state(underlying), placed: false, error: `At the ₹${actual} fill one lot risks ₹${Math.round(stressedLot)} stressed (gap + slippage), more than the ₹${settings.maxLossPerTrade} max loss per trade.` };
         sized = { ...plan, lots, quantity: lots * lot, riskReward, target, stop: stopPrice };
         if (multiples?.partial && multiples.partial > 1) {
@@ -925,7 +934,7 @@ export class SmartScalper {
     const position: ScalperPosition = {
       id, kind: plan.kind, side: plan.side, underlying, legs, openedAt: timestamp, entry,
       stop: round2(plan.stop + shift), target: round2(plan.target), initialRisk: round2((anchorStop ? entry : plan.entry) - plan.stop), highWater: entry, lowWater: entry, trailing: false,
-      spot: plan.spot, reason: plan.reason, status: "OPEN", ...(plan.signal ? { signal: plan.signal } : {}),
+      spot: plan.trail?.rule === "PDL_BF" ? null : plan.spot, reason: plan.reason, status: "OPEN", ...(plan.signal ? { signal: plan.signal } : {}),
       // R for the staged trail is measured from the ACTUAL entry to the stop.
       ...(plan.trail ? { trail: { rule: plan.trail.rule, risk: round2((anchorStop ? entry : plan.entry) - plan.stop), costPerUnit: round2(plan.trail.costPerUnit), stage: "INITIAL" as TrailStage } } : {}),
     };
@@ -933,11 +942,11 @@ export class SmartScalper {
     // trader can change the SL, target and trailing on the position at any time (modify).
     // NIFTY Sniper V2 (spec 14.4 / 14.5): one deterministic trail (its own staged rule) and the 2x
     // target closes the remainder; no smart trail or runner unless the trader switches it on the trade.
-    const deterministic = plan.trail?.rule === "SNIPER";
+    const deterministic = plan.trail?.rule === "SNIPER" || plan.trail?.rule === "PDL_BF";
     const smart = settings.smartTrail && !deterministic;
     position.controls = { mode: smart ? "SMART" : "RULE", points: null, runPastTarget: smart && settings.runPastTarget, resumeAbove: null, stage: "INITIAL", risk: position.initialRisk && position.initialRisk > 0 ? position.initialRisk : round2(entry * FALLBACK_RISK_PCT), targetRuns: 0 };
     // Money trail on (desk settings): the rupee P&L stop / trail / target replaces the strategy's.
-    if (settings.moneyTrail.enabled) {
+    if (settings.moneyTrail.enabled && plan.trail?.rule !== "PDL_BF") {
       const { enabled: _enabled, ...money } = settings.moneyTrail;
       void _enabled;
       const prices = moneyTrailPrices({ entry, quantity: plan.quantity, bestPnl: 0, config: money });
@@ -991,9 +1000,14 @@ export class SmartScalper {
         const sniper = position.trail?.rule === "SNIPER";
         // Smart trail with run-past-target: the target never closes the trade, it moves the stop up and the target out.
         const runner = position.controls?.mode === "SMART" && position.controls.runPastTarget;
+        // PDL-BF: only its fixed target and stop (the premium's own levels; no index, momentum or time exits).
+        const pdlBf = fixedLevels(position) && position.controls?.mode === "RULE";
         // Index levels only with a valid spot: a missing quote (0) must never read as a broken level.
         const spotKnown = Number.isFinite(spotPrice) && spotPrice > 0;
-        if (!manual && spotKnown && position.spot && (bull ? spotPrice <= position.spot.stop : spotPrice >= position.spot.stop)) reason = "SPOT_LEVEL_BROKEN";
+        if (pdlBf) {
+          if (position.stop !== null && value <= position.stop) reason = "STOPLOSS_HIT";
+          else if (position.target !== null && value >= position.target) reason = "TARGET_HIT";
+        } else if (!manual && spotKnown && position.spot && (bull ? spotPrice <= position.spot.stop : spotPrice >= position.spot.stop)) reason = "SPOT_LEVEL_BROKEN";
         else if (!manual && !sniper && !runner && spotKnown && position.spot && (bull ? spotPrice >= position.spot.target : spotPrice <= position.spot.target)) reason = "SPOT_TARGET";
         else if (!runner && position.target !== null && value >= position.target) reason = position.controls?.mode === "MONEY" ? "MONEY_TARGET" : sniper ? "TARGET_2X" : "TARGET";
         else if (position.stop !== null && value <= position.stop) reason = this.stopReason(position);
@@ -1038,7 +1052,9 @@ export class SmartScalper {
     }
     const before = { stop: position.stop, target: position.target, stage: position.trail?.stage, smart: controls?.stage };
     if ((mode === "RULE" || mode === "SMART") && position.stop !== null) {
-      if (position.trail) {
+      if (position.trail?.rule === "PDL_BF") {
+        // Fixed levels: the stop stays at the confirmation candle's low.
+      } else if (position.trail) {
         // Staged, cost-covered trail: VWAP-EMA in units of R, NIFTY Sniper in multiples of the fill.
         const next = position.trail.rule === "SNIPER"
           ? sniperTrail({ entry: position.entry, stop: position.stop, highWater: position.highWater, trail: position.trail })
@@ -1184,15 +1200,23 @@ export class SmartScalper {
       this.positions.push(slice);
       this.persist(slice, exitLegs.map(({ exit }) => exit));
       this.persist(position);
+      this.notifyExit(slice);
     } else {
       Object.assign(position, { status: "EXITED", exitAt: timestamp, exitReason: reason, exitValue, realizedPnl: pnl });
       this.persist(position, exitLegs.map(({ exit }) => exit));
+      this.notifyExit(position);
     }
     this.realizedToday = round2(this.realizedToday + pnl);
     if (position.kind !== "MANUAL") {
       if (pnl < 0) { this.consecutiveLosses += 1; this.lastLossAt = this.clock().getTime(); } else this.consecutiveLosses = 0;
     }
     return pnl;
+  }
+
+  private notifyExit(position: ScalperPosition) {
+    if (!exitListeners.size) return;
+    const view = this.view(position);
+    for (const listener of exitListeners) { try { listener(view); } catch { /* a journal failure never affects trading */ } }
   }
 
   private persist(position: ScalperPosition, exits?: number[]) {

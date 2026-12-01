@@ -20,9 +20,13 @@ import type { PositionView, ScalperSettings } from "../../../services/paper-trad
  * risk, broker health, the trade cap, the loss cool-down, each underlying's session (09:15-15:15 IST index options, 09:20-22:45 IST MCX). Paper only.
  */
 
-export type AutoStrategy = "VWAP_EMA_SCALP" | "NIFTY_SNIPER";
-export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI" };
-export type AutoTraderConfig = { enabled: boolean; strategy: AutoStrategy; indices: string[]; riskReward: "1:1" | "1:2"; settings: Partial<ScalperSettings>; updatedAt: string | null };
+export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER";
+export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI" };
+/** PDL-BF (Previous Day Low Breakdown Failure) is the default strategy of the auto-trader. */
+export const DEFAULT_AUTO_STRATEGY: AutoStrategy = "PDL_BF";
+/** Bumped when the default strategy changes: a saved config from before is moved onto the new default once. */
+const DEFAULTS_VERSION = 2;
+export type AutoTraderConfig = { enabled: boolean; strategy: AutoStrategy; indices: string[]; riskReward: "1:1" | "1:2"; settings: Partial<ScalperSettings>; updatedAt: string | null; defaultsVersion?: number };
 export type AutoTraderEvent = { at: string; index: string; status: "PLACED" | "WAITING" | "BLOCKED" | "IN_TRADE" | "CLOSED" | "ERROR"; text: string };
 export type AutoTraderDeps = {
   /** Run the strategy and place a confirmed setup; mirrors POST /api/algo-trading PLACE_ON_SCALPER. */
@@ -40,12 +44,12 @@ type State = {
 
 // Index options and MCX commodity options; each is traded inside its own session (lib/underlyings).
 const INDICES = new Set(["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL", "GOLD"]);
-const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]) };
-const strategyOf = (value: unknown): AutoStrategy => (value === "NIFTY_SNIPER" ? "NIFTY_SNIPER" : "VWAP_EMA_SCALP");
+const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { PDL_BF: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]), VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]) };
+const strategyOf = (value: unknown): AutoStrategy => (value === "NIFTY_SNIPER" ? "NIFTY_SNIPER" : value === "VWAP_EMA_SCALP" ? "VWAP_EMA_SCALP" : DEFAULT_AUTO_STRATEGY);
 const CONFIG_DOC = ["settings", "vwapAutoTrader"] as const;
 /** Seconds after each minute's close: the 1-minute candle has to be complete in the feed. */
 const AFTER_CLOSE_MS = 6_000;
-const EMPTY: AutoTraderConfig = { enabled: false, strategy: "VWAP_EMA_SCALP", indices: [], riskReward: "1:2", settings: {}, updatedAt: null };
+const EMPTY: AutoTraderConfig = { enabled: false, strategy: DEFAULT_AUTO_STRATEGY, indices: [], riskReward: "1:2", settings: {}, updatedAt: null, defaultsVersion: DEFAULTS_VERSION };
 
 const holder = globalThis as typeof globalThis & { __tradepulseVwapAutoTrader?: State };
 const state = (holder.__tradepulseVwapAutoTrader ??= {
@@ -80,10 +84,11 @@ function record(event: Omit<AutoTraderEvent, "at">) {
 }
 
 const sanitize = (raw: Partial<AutoTraderConfig> | null | undefined): AutoTraderConfig => {
-  const strategy = strategyOf(raw?.strategy);
+  // A config saved before PDL-BF became the default is moved onto it once; later choices are kept.
+  const strategy = raw && raw.defaultsVersion !== DEFAULTS_VERSION ? DEFAULT_AUTO_STRATEGY : strategyOf(raw?.strategy);
   const allowed = STRATEGY_INDICES[strategy];
   const indices = [...new Set((Array.isArray(raw?.indices) ? raw!.indices : []).map((item) => String(item).toUpperCase()).filter((item) => allowed.has(item)))];
-  return { enabled: Boolean(raw?.enabled) && indices.length > 0, strategy, indices, riskReward: raw?.riskReward === "1:1" ? "1:1" : "1:2", settings: raw?.settings && typeof raw.settings === "object" ? raw.settings : {}, updatedAt: raw?.updatedAt ?? null };
+  return { enabled: Boolean(raw?.enabled) && indices.length > 0, strategy, indices, riskReward: raw?.riskReward === "1:1" ? "1:1" : "1:2", settings: raw?.settings && typeof raw.settings === "object" ? raw.settings : {}, updatedAt: raw?.updatedAt ?? null, defaultsVersion: DEFAULTS_VERSION };
 };
 
 async function ensureLoaded() {
@@ -111,7 +116,7 @@ export async function vwapAutoTraderTick() {
     state.openTrade = open;
     const name = AUTO_STRATEGY_NAMES[config.strategy];
     if (before && !open) record({ index: before.underlying, status: "CLOSED", text: `${before.label} exited: the next ${name} entry is allowed` });
-    if (open) {
+    if (open && config.strategy !== "PDL_BF") {
       record({ index: open.underlying, status: "IN_TRADE", text: `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL` });
       return { skipped: "in-trade" as const };
     }
@@ -126,7 +131,8 @@ export async function vwapAutoTraderTick() {
       }
       const reasons = Array.isArray(body.reasons) ? (body.reasons as unknown[]).slice(0, 4).join(", ") : "";
       const error = String(body.error ?? `HTTP ${result.status}`);
-      if (body.blockedByOpenTrade) { record({ index, status: "IN_TRADE", text: error }); return { placed: null }; }
+      if (body.waiting) { record({ index, status: "WAITING", text: String(body.summary ?? `${name}: waiting for a confirmed setup`) }); continue; }
+      if (body.blockedByOpenTrade) { record({ index, status: "IN_TRADE", text: open ? `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): ${error}` : error }); return { placed: null }; }
       if (result.status === 0) record({ index, status: "ERROR", text: error });
       else if (error.startsWith("V5 no-trade gate")) record({ index, status: "WAITING", text: `${name}: waiting for a confirmed setup${body.strategyReason && config.strategy === "NIFTY_SNIPER" ? ` (${String(body.strategyReason).slice(0, 160)})` : reasons ? `: ${reasons}` : ""}` });
       else record({ index, status: "BLOCKED", text: `${error}${reasons ? ` (${reasons})` : ""}` });
