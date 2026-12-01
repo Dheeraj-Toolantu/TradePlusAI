@@ -49,7 +49,8 @@ const FIELDS: Array<{ key: string; label: string; step?: number; hint: string }>
   { key: "minBreakdownDepthPct", label: "Min breakdown depth %", step: 0.5, hint: "0 = record only (spec 17 A)." },
 ];
 
-export function PdlBfPanel() {
+/** `embedded`: rendered inside the execution page's strategy card (which supplies the title). */
+export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
   const [data, setData] = useState<Dashboard | null>(null);
   const [tab, setTab] = useState<(typeof TABS)[number]>("Scanner");
   const [index, setIndex] = useState("NIFTY");
@@ -104,11 +105,11 @@ export function PdlBfPanel() {
   const counts = useMemo(() => rows.reduce<Record<string, number>>((acc, row) => { acc[row.state] = (acc[row.state] ?? 0) + 1; return acc; }, {}), [rows]);
 
   return (
-    <article className="mi-card pdl-bf">
+    <article className={embedded ? "pdl-bf pdl-bf-embedded" : "mi-card pdl-bf"}>
       <header className="pdl-bf-head">
         <div>
-          <span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · 1:{String(data?.config?.riskReward ?? 2)}</span>
-          <h2>PDL-BF · Previous Day Low Breakdown Failure</h2>
+          {embedded ? null : <><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · 1:{String(data?.config?.riskReward ?? 2)}</span>
+          <h2>PDL-BF · Previous Day Low Breakdown Failure</h2></>}
           <p className="mi-note">Each option contract&apos;s own previous-day low. Breach below PDL → wait (no entry) → a completed 5m candle closes strictly above PDL → BUY on the next candle · SL = confirmation candle low · target = entry + 2 × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:15.</p>
         </div>
         <div className="pdl-bf-auto">

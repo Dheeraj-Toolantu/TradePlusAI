@@ -463,6 +463,8 @@
 
 /* PDL-BF desk (default strategy) */
 .pdl-bf { display: grid; gap: 8px; margin-bottom: 12px; }
+.pdl-bf-embedded { margin: 10px 0 0; min-width: 0; }
+.pdl-bf-embedded .pdl-bf-head > div:first-child { flex-basis: 280px; }
 .pdl-bf-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 .pdl-bf-head > div:first-child { flex: 1 1 420px; min-width: 0; }
 .pdl-bf-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; max-width: 520px; }
