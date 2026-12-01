@@ -368,13 +368,21 @@ listenerHolder.__tradepulsePdlBfExitListener?.();
 listenerHolder.__tradepulsePdlBfExitListener = onScalperExit((view) => { void onExit(view); });
 
 // ---- dashboard -----------------------------------------------------------------------------------
+const DASHBOARD_READ_MS = 30_000;
+const dashboardReads = { at: -Infinity, signals: { breakdowns: 0, confirmed: 0 } };
 export async function pdlBfDashboard() {
   await ensureConfig();
   await ensureJournal();
-  const journal = await store.listJournal(500).catch(() => [...state.journalCache.values()]);
-  for (const entry of journal) if (!state.journalCache.has(entry.tradeId) || state.journalCache.get(entry.tradeId)!.status !== "CLOSED") state.journalCache.set(entry.tradeId, entry);
+  // Firestore is read at most every 30 s (the page polls every 15 s); this process's own trades and
+  // exits are already in journalCache, so the view stays current in between.
+  const now = deps().now();
+  if (now - dashboardReads.at > DASHBOARD_READ_MS) {
+    const [journal, signals] = await Promise.all([store.listJournal(500).catch(() => null), store.listSignals(2000).catch(() => null)]);
+    if (journal) for (const entry of journal) if (!state.journalCache.has(entry.tradeId) || state.journalCache.get(entry.tradeId)!.status !== "CLOSED") state.journalCache.set(entry.tradeId, entry);
+    if (signals) dashboardReads.signals = { breakdowns: signals.filter((signal) => signal.breakdownTime).length, confirmed: signals.filter((signal) => signal.confirmationTime).length };
+    dashboardReads.at = now;
+  }
   const rows = [...state.journalCache.values()].sort((a, b) => Date.parse(b.entryTime) - Date.parse(a.entryTime));
-  const signals = await store.listSignals(2000).catch(() => [] as store.PdlBfSignalRecord[]);
   const snapshot = await getScalper().snapshot();
   return {
     config: state.config,
@@ -385,8 +393,8 @@ export async function pdlBfDashboard() {
     positions: snapshot.positions.filter((position) => position.trail?.rule === "PDL_BF"),
     journal: rows,
     performance: {
-      totalBreakdowns: Math.max(signals.filter((signal) => signal.breakdownTime).length, state.counters.breakdowns.size),
-      confirmedSignals: Math.max(signals.filter((signal) => signal.confirmationTime).length, state.counters.confirmed.size),
+      totalBreakdowns: Math.max(dashboardReads.signals.breakdowns, state.counters.breakdowns.size),
+      confirmedSignals: Math.max(dashboardReads.signals.confirmed, state.counters.confirmed.size),
       today: { breakdowns: state.counters.breakdowns.size, confirmed: state.counters.confirmed.size },
       ...performanceStats(rows),
     },
@@ -423,4 +431,4 @@ export function configurePdlBfRunner(input: { origin?: string; deps?: PdlBfDeps 
 }
 
 /** Tests only. */
-export function resetPdlBfRunner() { Object.assign(state, fresh()); }
+export function resetPdlBfRunner() { Object.assign(state, fresh()); dashboardReads.at = -Infinity; dashboardReads.signals = { breakdowns: 0, confirmed: 0 }; }

@@ -338,7 +338,8 @@ def analyze_market(payload: dict) -> dict:
     verdict = build_verdict(tech, smc, flow, sentiment)
     plan = build_trade_plan(bars, tech, smc, flow, vol, verdict, session, meta)
     macro = score_macro(payload.get("macro")) if payload.get("macro") else None
-    operator = analyze_operator(bars, tech, smc, flow, vol, verdict, sentiment, macro, {**meta, "market_open": session["market_open"]})
+    # The operator footprint / FVG fill-odds card was removed from the algo page; it is only computed on request.
+    operator = analyze_operator(bars, tech, smc, flow, vol, verdict, sentiment, macro, {**meta, "market_open": session["market_open"]}) if payload.get("include_operator") else None
     # 1-minute candles only confirm entries at the 5-minute zones; completed candles only.
     bars_1m = parse_bars(payload.get("candles_1m") or [])
     smart_entry = analyze_smart_entry(bars, bars_1m, tech, smc, flow, vol, verdict, sentiment, macro, session, meta) if bars_1m else {"available": False, "status": "WAIT", "reason": "1-minute candles unavailable"}

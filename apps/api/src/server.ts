@@ -212,9 +212,8 @@ const heartbeat = setInterval(() => {
 sockets.on("close", () => clearInterval(heartbeat));
 
 // ---- Sentiment history: index + commodity sentiment into Firestore ----
-// Every minute (whether or not a tab is open) ask the web app to record; it stores one snapshot
-// per 15-minute slot and another as soon as an index or commodity reverses. SENTIMENT_RECORDER=off
-// disables it (e.g. when an external scheduler calls POST /api/sentiment-history instead).
+// Off by default (it slowed the algo trading page). With SENTIMENT_RECORDER=on, every minute ask
+// the web app to record; it stores one snapshot per 5-minute slot and another on a reversal.
 const recorderMs = Math.max(30_000, Number(process.env.SENTIMENT_RECORD_MS) || 60_000);
 let recording = false;
 async function recordSentimentHistory() {
@@ -231,7 +230,7 @@ async function recordSentimentHistory() {
     recording = false;
   }
 }
-if (process.env.SENTIMENT_RECORDER !== "off") {
+if (process.env.SENTIMENT_RECORDER === "on") {
   const recorder = setInterval(() => { void recordSentimentHistory(); }, recorderMs);
   setTimeout(() => { void recordSentimentHistory(); }, 15_000); // give the web app a moment to start
   sockets.on("close", () => clearInterval(recorder));
