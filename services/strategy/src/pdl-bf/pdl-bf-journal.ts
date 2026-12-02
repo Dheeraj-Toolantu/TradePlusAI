@@ -24,6 +24,10 @@ export type PdlBfJournalEntry = {
   previousDayHigh: number;
   previousDayLow: number;
   previousDayClose: number;
+  /** The level the setup traded around: PDL (previous day low) or P4HL (previous 4H candle low). Older rows lack it (= PDL). */
+  levelKind?: "PDL" | "P4HL";
+  referenceLevel?: number;
+  referenceSource?: string;
   /** Breakdown. */
   breakdownTime: string | null;
   breakdownPrice: number | null;
@@ -97,6 +101,7 @@ export function journalEntryOnFill(setup: PdlBfSetup, fill: EntryFill, now = Dat
     tradingDate: setup.levels.tradingDate, weekday: WEEKDAYS[new Date(`${setup.levels.tradingDate}T00:00:00Z`).getUTCDay()],
     underlying: setup.contract.underlying, symbol: setup.contract.symbol, optionType: setup.contract.optionType, strike: setup.contract.strike, expiry: setup.contract.expiry, lotSize: setup.contract.lotSize,
     previousSessionDate: setup.levels.previousSessionDate, previousDayHigh: setup.levels.previousDayHigh, previousDayLow: setup.levels.previousDayLow, previousDayClose: setup.levels.previousDayClose,
+    levelKind: setup.reference.kind, referenceLevel: setup.reference.level, referenceSource: setup.reference.source,
     breakdownTime: iso(setup.breakdownTime), breakdownPrice: setup.breakdownPrice, lowestAfterBreakdown: setup.lowestAfterBreakdown === null ? null : round2(setup.lowestAfterBreakdown),
     breakdownDepth: setup.breakdownDepth, breakdownDepthPct: setup.breakdownDepthPct,
     confirmationTime: iso(c?.time), confirmationOpen: c?.open ?? null, confirmationHigh: c?.high ?? null, confirmationLow: c?.low ?? null, confirmationClose: c?.close ?? null, confirmationVolume: c?.volume ?? null,
@@ -152,6 +157,8 @@ export type PdlBfPerformance = {
   byWeekday: Record<string, GroupStats>;
   byPremiumBucket: Record<string, GroupStats>;
   byOutcome: Record<string, number>;
+  /** PDL vs previous-4H-low trades. */
+  byLevel: Record<string, GroupStats>;
 };
 
 const premiumBucket = (price: number) => (price < 50 ? "<50" : price < 100 ? "50-100" : price < 200 ? "100-200" : price < 400 ? "200-400" : "400+");
@@ -206,12 +213,13 @@ export function performanceStats(entries: PdlBfJournalEntry[]): PdlBfPerformance
     byWeekday: group((entry) => entry.weekday),
     byPremiumBucket: group((entry) => premiumBucket(entry.entryPrice)),
     byOutcome,
+    byLevel: group((entry) => entry.levelKind ?? "PDL"),
   };
 }
 
 export const JOURNAL_COLUMNS: Array<keyof PdlBfJournalEntry> = [
   "tradingDate", "weekday", "underlying", "symbol", "optionType", "strike", "expiry", "lotSize",
-  "previousSessionDate", "previousDayHigh", "previousDayLow", "previousDayClose",
+  "previousSessionDate", "previousDayHigh", "previousDayLow", "previousDayClose", "levelKind", "referenceLevel", "referenceSource",
   "breakdownTime", "breakdownPrice", "lowestAfterBreakdown", "breakdownDepth", "breakdownDepthPct",
   "confirmationTime", "confirmationOpen", "confirmationHigh", "confirmationLow", "confirmationClose", "confirmationVolume",
   "recoveryCandles", "recoveryBodyPct", "recoveryLowerWickPct", "recoveryClosePositionPct", "recoveryRelativeVolume",

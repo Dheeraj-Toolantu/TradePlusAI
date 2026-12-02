@@ -874,11 +874,11 @@ export default function ExecutionPage() {
           <article className="mi-card exec-strategy">
             <div className="algo-panel-head">
               {pdlBfView
-                ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · 1:2</span><h2>PDL-BF · Previous Day Low Breakdown Failure</h2></div>
+                ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:2 · 4H LOW 1:1.5</span><h2>PDL-BF · Previous Day / 4H Low Breakdown Failure</h2></div>
                 : <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>}
               <div className="exec-strategy-controls">
                 <select aria-label="Strategy" value={pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") { setPdlBfView(true); setMessage("PDL-BF selected: the default auto-trading strategy. Turn an index on to let the server place confirmed setups (paper)."); } else { setPdlBfView(false); selectStrategy(next as SignalStrategy); } }} title="The strategy this card shows; VWAP-EMA and NIFTY Sniper are also what the Scalper trades">
-                  <option value="PDL_BF">Strategy: PDL-BF (Previous Day Low Breakdown Failure)</option>
+                  <option value="PDL_BF">Strategy: PDL-BF (Previous Day / 4H Low Breakdown Failure)</option>
                   <option value="VWAP_EMA_SCALP">Strategy: VWAP-EMA Scalper</option>
                   <option value="NIFTY_SNIPER">Strategy: NIFTY Sniper AI</option>
                 </select>

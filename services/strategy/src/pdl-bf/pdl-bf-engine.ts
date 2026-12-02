@@ -11,6 +11,11 @@
  *   STOP      -> the confirmation candle's low
  *   TARGET    -> entry + 2 x (entry - stop), re-derived from the actual fill
  *
+ * The same breakdown-failure rules also run against the PREVIOUS 4-HOUR CANDLE's low (P4HL), with a
+ * 1:1.5 target. 4-hour candles are anchored at the 09:15 open (09:15-13:15, 13:15-15:30), so before
+ * 13:15 the previous 4H candle is the previous session's 13:15-15:30 candle, and from 13:15 it is
+ * today's 09:15-13:15 candle. Each level is its own setup (own id, own R:R); both go to the scalper.
+ *
  * The evaluation replays today's completed candles from scratch on every call, so a restart rebuilds
  * exactly the same setup state from market data (nothing has to be remembered between calls except
  * which setups were traded).
@@ -27,8 +32,12 @@ export type PdlBfRanking = "VOLUME" | "RELATIVE_VOLUME" | "SPREAD" | "RECOVERY_S
 export type PdlBfConfig = {
   /** Candle timeframe in minutes (the strategy is defined on 5). */
   timeframeMinutes: number;
-  /** Target = entry + riskReward x (entry - stop). */
+  /** Target = entry + riskReward x (entry - stop) for a previous-DAY-low setup. */
   riskReward: number;
+  /** Also trade breakdown failures of the previous 4-hour candle's low. */
+  fourHourEnabled: boolean;
+  /** Target multiple for a previous-4H-low setup. */
+  fourHourRiskReward: number;
   /** New PDL-BF entries per day. */
   maxTradesPerDay: number;
   /** Disabled by default: one setup per contract per day. */
@@ -80,6 +89,8 @@ export type PdlBfConfig = {
 export const DEFAULT_PDL_BF_CONFIG: PdlBfConfig = {
   timeframeMinutes: 5,
   riskReward: 2,
+  fourHourEnabled: true,
+  fourHourRiskReward: 1.5,
   maxTradesPerDay: 3,
   reEntry: false,
   maxSetupsPerContract: 2,
@@ -134,6 +145,8 @@ export function pdlBfConfig(input: Partial<Record<keyof PdlBfConfig, unknown>> =
   return {
     timeframeMinutes: [1, 3, 5, 15].includes(Number(raw.timeframeMinutes)) ? Number(raw.timeframeMinutes) : d.timeframeMinutes,
     riskReward: clampNum(raw.riskReward, 0.5, 10, d.riskReward),
+    fourHourEnabled: bool(raw.fourHourEnabled, d.fourHourEnabled),
+    fourHourRiskReward: clampNum(raw.fourHourRiskReward, 0.5, 10, d.fourHourRiskReward),
     maxTradesPerDay: Math.floor(clampNum(raw.maxTradesPerDay, 1, 20, d.maxTradesPerDay)),
     reEntry: bool(raw.reEntry, d.reEntry),
     maxSetupsPerContract: Math.floor(clampNum(raw.maxSetupsPerContract, 1, 10, d.maxSetupsPerContract)),
@@ -223,6 +236,57 @@ export function previousDayLevels(rawCandles: PdlBfCandle[], tradingDate: string
   };
 }
 
+// ---- reference levels: previous day low and previous 4-hour candle low --------------------------
+export type LevelKind = "PDL" | "P4HL";
+export const LEVEL_NAMES: Record<LevelKind, string> = { PDL: "PDL", P4HL: "4H low" };
+export type ReferenceLevel = {
+  kind: LevelKind;
+  /** The low being watched. */
+  level: number;
+  /** Where it came from, e.g. "2026-11-02" or "4H 2026-11-03 09:15-13:15". */
+  source: string;
+  /** Breakdowns may start only on candles in [from, until); a started setup may run past `until`. */
+  from: number;
+  until: number;
+  riskReward: number;
+};
+
+/** 4-hour candles anchored at the session open. */
+const SESSION_OPEN_MIN = 9 * 60 + 15;
+const SESSION_CLOSE_MIN = 15 * 60 + 30;
+const FOUR_HOURS_MIN = 240;
+const istAt = (date: string, minutes: number) => Date.parse(`${date}T00:00:00Z`) - IST_OFFSET_MS + minutes * 60_000;
+
+export function pdlReference(levels: PreviousDayLevels, config: Pick<PdlBfConfig, "riskReward">): ReferenceLevel {
+  return { kind: "PDL", level: levels.previousDayLow, source: levels.previousSessionDate, from: -Infinity, until: Infinity, riskReward: config.riskReward };
+}
+
+/**
+ * The previous-4H-candle lows in force today, one per 4H window that has started by `now`:
+ *  - 09:15-13:15 today watches the low of the previous session's 13:15-15:30 candle;
+ *  - 13:15-15:30 today watches the low of today's 09:15-13:15 candle (complete at 13:15).
+ * A 4H candle with too few underlying candles (missing data) is not trusted and is skipped.
+ */
+export function fourHourReferences(rawCandles: PdlBfCandle[], levels: PreviousDayLevels, now: number, config: Pick<PdlBfConfig, "timeframeMinutes" | "fourHourEnabled" | "fourHourRiskReward">): ReferenceLevel[] {
+  if (!config.fourHourEnabled) return [];
+  const candles = normaliseCandles(rawCandles);
+  const today = levels.tradingDate;
+  const secondStart = SESSION_OPEN_MIN + FOUR_HOURS_MIN;
+  const lowOf = (date: string, fromMin: number, toMin: number) => {
+    const inside = candles.filter((candle) => istDateOf(candle.time) === date && istMinutesOf(candle.time) >= fromMin && istMinutesOf(candle.time) < toMin);
+    const expected = Math.floor((toMin - fromMin) / config.timeframeMinutes);
+    return inside.length >= Math.ceil(expected * 0.6) ? round2(Math.min(...inside.map((candle) => candle.low))) : null;
+  };
+  const out: ReferenceLevel[] = [];
+  const morning = lowOf(levels.previousSessionDate, secondStart, SESSION_CLOSE_MIN);
+  if (morning !== null) out.push({ kind: "P4HL", level: morning, source: `4H ${levels.previousSessionDate} ${minutesToHhmm(secondStart)}-${minutesToHhmm(SESSION_CLOSE_MIN)}`, from: istAt(today, SESSION_OPEN_MIN), until: istAt(today, secondStart), riskReward: config.fourHourRiskReward });
+  if (now >= istAt(today, secondStart)) {
+    const afternoon = lowOf(today, SESSION_OPEN_MIN, secondStart);
+    if (afternoon !== null) out.push({ kind: "P4HL", level: afternoon, source: `4H ${today} ${minutesToHhmm(SESSION_OPEN_MIN)}-${minutesToHhmm(secondStart)}`, from: istAt(today, secondStart), until: istAt(today, SESSION_CLOSE_MIN), riskReward: config.fourHourRiskReward });
+  }
+  return out;
+}
+
 // ---- recovery-candle analytics (spec 17 B, recorded, not filters) ------------------------------
 export type RecoveryMetrics = { bodyPct: number; lowerWickPct: number; closePositionPct: number; relativeVolume: number | null; bullish: boolean };
 export function recoveryMetrics(candle: PdlBfCandle, previous: PdlBfCandle[]): RecoveryMetrics {
@@ -256,6 +320,8 @@ export type PdlBfSetup = {
   setupId: string;
   contract: PdlBfContractInfo;
   levels: PreviousDayLevels;
+  /** The low this setup trades around (previous day low or previous 4H candle low) and its R:R. */
+  reference: ReferenceLevel;
   state: PdlBfState;
   /** Breakdown (FR-03). */
   breakdownTime: number | null;
@@ -291,14 +357,17 @@ export type EvaluateInput = {
   config: PdlBfConfig;
   /** Setups of this contract that were placed, by setup id (from the scalper / journal). */
   trades?: Record<string, TradeStatus>;
+  /** The level to trade around; the previous day low when omitted. */
+  reference?: ReferenceLevel;
 };
 
 const tickDown = (value: number, tick: number) => round2(Math.floor(value / tick + 1e-9) * tick);
 
-function blankSetup(contract: PdlBfContractInfo, levels: PreviousDayLevels, cycle: number): PdlBfSetup {
+const ID_PREFIX: Record<LevelKind, string> = { PDL: "PDLBF", P4HL: "P4HBF" };
+function blankSetup(contract: PdlBfContractInfo, levels: PreviousDayLevels, reference: ReferenceLevel, cycle: number): PdlBfSetup {
   return {
-    setupId: `PDLBF:${contract.symbol}:${levels.tradingDate}:${cycle}`,
-    contract, levels, state: "SCANNING",
+    setupId: `${ID_PREFIX[reference.kind]}:${contract.symbol}:${levels.tradingDate}:${reference.kind === "PDL" ? "" : `${istTimeLabel(Math.max(reference.from, 0)).replace(":", "")}-`}${cycle}`,
+    contract, levels, reference, state: "SCANNING",
     breakdownTime: null, breakdownPrice: null, breakdownSource: null, lowestAfterBreakdown: null, breakdownDepth: null, breakdownDepthPct: null,
     confirmation: null, recovery: null, recoveryCandles: null, stopLoss: null, entryWindowStart: null, entryWindowEnd: null, invalidationReason: null, events: [],
   };
@@ -310,7 +379,7 @@ function note(setup: PdlBfSetup, at: number, state: PdlBfState, text: string) {
 }
 
 function setDepth(setup: PdlBfSetup) {
-  const pdl = setup.levels.previousDayLow;
+  const pdl = setup.reference.level;
   if (setup.lowestAfterBreakdown === null) return;
   setup.breakdownDepth = round2(pdl - setup.lowestAfterBreakdown);
   setup.breakdownDepthPct = round2(((pdl - setup.lowestAfterBreakdown) / pdl) * 100);
@@ -323,17 +392,21 @@ function setDepth(setup: PdlBfSetup) {
  */
 export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
   const { contract, levels, now, config } = input;
-  const pdl = levels.previousDayLow;
+  const reference = input.reference ?? pdlReference(levels, config);
+  const pdl = reference.level;
+  const name = LEVEL_NAMES[reference.kind];
+  const prefix = ID_PREFIX[reference.kind];
   const intervalMs = config.timeframeMinutes * 60_000;
   const today = levels.tradingDate;
-  const candles = normaliseCandles(input.candles).filter((candle) => istDateOf(candle.time) === today);
+  // A 4H level is watched from the start of its own 4H window.
+  const candles = normaliseCandles(input.candles).filter((candle) => istDateOf(candle.time) === today && candle.time >= reference.from);
   // FR-04: only fully completed candles. A candle is complete once its interval has ended.
   const completed = candles.filter((candle) => candle.time + intervalMs <= now);
   const setups: PdlBfSetup[] = [];
   let cycle = 1;
-  let setup = blankSetup(contract, levels, cycle);
+  let setup = blankSetup(contract, levels, reference, cycle);
   setups.push(setup);
-  note(setup, completed[0]?.time ?? now, "SCANNING", `PDL ₹${pdl} from ${levels.previousSessionDate} (${levels.candles} candles); monitoring`);
+  note(setup, completed[0]?.time ?? Math.max(now, Number.isFinite(reference.from) ? reference.from : now), "SCANNING", reference.kind === "PDL" ? `PDL ₹${pdl} from ${levels.previousSessionDate} (${levels.candles} candles); monitoring` : `4H low ₹${pdl} (${reference.source}); monitoring until ${istTimeLabel(reference.until)}, target 1:${reference.riskReward}`);
   const maxSetups = config.reEntry ? config.maxSetupsPerContract : 1;
   /** A traded setup blocks a new cycle until its position has closed. */
   let resumeAfter = -Infinity;
@@ -342,7 +415,7 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
     // Re-entry: a fresh cycle may start after a candle closes back above PDL.
     if (!config.reEntry || setups.length >= maxSetups) return false;
     cycle += 1;
-    setup = blankSetup(contract, levels, cycle);
+    setup = blankSetup(contract, levels, reference, cycle);
     setups.push(setup);
     note(setup, at, "SCANNING", `Re-entry enabled: new setup cycle ${cycle}`);
     return true;
@@ -354,6 +427,8 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
     const end = candle.time + intervalMs;
     if (candle.time < resumeAfter) continue;
     if (setup.state === "SCANNING") {
+      // A new breakdown of a 4H level must start inside that level's own 4H window.
+      if (candle.time >= reference.until) break;
       if (!armed) { if (candle.close > pdl) armed = true; continue; }
       if (candle.low < pdl) {
         setup.breakdownTime = candle.time;
@@ -362,10 +437,10 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
         setup.lowestAfterBreakdown = candle.low;
         setDepth(setup);
         // The breakdown candle's own id makes the setup id unique and stable across restarts.
-        setup.setupId = `PDLBF:${contract.symbol}:${today}:${istTimeLabel(candle.time).replace(":", "")}`;
-        note(setup, candle.time, "BREAKDOWN_DETECTED", `Premium traded ₹${round2(candle.low)} below PDL ₹${pdl} at ${istTimeLabel(candle.time)}; no entry on the breach`);
+        setup.setupId = `${prefix}:${contract.symbol}:${today}:${istTimeLabel(candle.time).replace(":", "")}`;
+        note(setup, candle.time, "BREAKDOWN_DETECTED", `Premium traded ₹${round2(candle.low)} below ${name} ₹${pdl} at ${istTimeLabel(candle.time)}; no entry on the breach`);
         if ((setup.breakdownDepthPct ?? 0) > config.maxBreakdownDepthPct) {
-          setup.invalidationReason = `BREAKDOWN_TOO_DEEP: premium fell ${setup.breakdownDepthPct}% below PDL (max ${config.maxBreakdownDepthPct}%)`;
+          setup.invalidationReason = `BREAKDOWN_TOO_DEEP: premium fell ${setup.breakdownDepthPct}% below ${name} (max ${config.maxBreakdownDepthPct}%)`;
           note(setup, end, "INVALIDATED", setup.invalidationReason);
           armed = candle.close > pdl;
           if (!finish(end)) break;
@@ -384,12 +459,12 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
       setDepth(setup);
       const elapsed = Math.round((candle.time - (setup.breakdownTime ?? candle.time)) / intervalMs);
       if ((setup.breakdownDepthPct ?? 0) > config.maxBreakdownDepthPct) {
-        setup.invalidationReason = `BREAKDOWN_TOO_DEEP: premium fell ${setup.breakdownDepthPct}% below PDL (max ${config.maxBreakdownDepthPct}%)`;
+        setup.invalidationReason = `BREAKDOWN_TOO_DEEP: premium fell ${setup.breakdownDepthPct}% below ${name} (max ${config.maxBreakdownDepthPct}%)`;
         note(setup, end, "INVALIDATED", setup.invalidationReason);
       } else if (candle.close > pdl) {
         confirm(setup, candle, completed.slice(0, index), elapsed, end, intervalMs, config);
       } else if (elapsed >= config.setupTimeoutCandles) {
-        setup.invalidationReason = `SETUP_TIMEOUT: no close above PDL within ${config.setupTimeoutCandles} candles of the breakdown`;
+        setup.invalidationReason = `SETUP_TIMEOUT: no close above ${name} within ${config.setupTimeoutCandles} candles of the breakdown`;
         note(setup, end, "INVALIDATED", setup.invalidationReason);
       }
       if ((setup.state as PdlBfState) === "INVALIDATED") { armed = false; if (!finish(end)) break; }
@@ -417,15 +492,15 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
 
   // Live: the LTP shows a breach before the candle completes (alert + recovery monitoring start).
   const ltp = input.ltp;
-  if (setup.state === "SCANNING" && armed && ltp && ltp.price > 0 && ltp.price < pdl && istDateOf(ltp.at) === today && now - ltp.at < 5 * 60_000) {
+  if (setup.state === "SCANNING" && armed && ltp && ltp.price > 0 && ltp.price < pdl && istDateOf(ltp.at) === today && now - ltp.at < 5 * 60_000 && ltp.at >= reference.from && ltp.at < reference.until) {
     const bucket = Math.floor((ltp.at + IST_OFFSET_MS) / intervalMs) * intervalMs - IST_OFFSET_MS;
     setup.breakdownTime = bucket;
     setup.breakdownPrice = round2(ltp.price);
     setup.breakdownSource = "LTP";
     setup.lowestAfterBreakdown = ltp.price;
     setDepth(setup);
-    setup.setupId = `PDLBF:${contract.symbol}:${today}:${istTimeLabel(bucket).replace(":", "")}`;
-    note(setup, ltp.at, "BREAKDOWN_DETECTED", `LTP ₹${round2(ltp.price)} broke below PDL ₹${pdl}; recovery monitoring started (no entry on the breach)`);
+    setup.setupId = `${prefix}:${contract.symbol}:${today}:${istTimeLabel(bucket).replace(":", "")}`;
+    note(setup, ltp.at, "BREAKDOWN_DETECTED", `LTP ₹${round2(ltp.price)} broke below ${name} ₹${pdl}; recovery monitoring started (no entry on the breach)`);
   } else if ((setup.state === "WAITING_FOR_RECOVERY" || setup.state === "BREAKDOWN_DETECTED") && ltp && ltp.price > 0 && istDateOf(ltp.at) === today) {
     setup.lowestAfterBreakdown = Math.min(setup.lowestAfterBreakdown ?? ltp.price, ltp.price);
     setDepth(setup);
@@ -447,10 +522,21 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
   return setups;
 }
 
+/** Every reference level in force today for this contract: the previous day low plus the previous-4H-candle lows. */
+export function referencesFor(candles: PdlBfCandle[], levels: PreviousDayLevels, now: number, config: PdlBfConfig): ReferenceLevel[] {
+  return [pdlReference(levels, config), ...fourHourReferences(candles, levels, now, config)];
+}
+
+/** Setups for every reference level (PDL at 1:riskReward, previous 4H low at 1:fourHourRiskReward). */
+export function evaluateAllLevels(input: Omit<EvaluateInput, "reference">): PdlBfSetup[] {
+  return referencesFor(input.candles, input.levels, input.now, input.config).flatMap((reference) => evaluateContract({ ...input, reference }));
+}
+
 function confirm(setup: PdlBfSetup, candle: PdlBfCandle, before: PdlBfCandle[], recoveryCandles: number, end: number, intervalMs: number, config: PdlBfConfig) {
-  const pdl = setup.levels.previousDayLow;
+  const pdl = setup.reference.level;
+  const name = LEVEL_NAMES[setup.reference.kind];
   if ((setup.breakdownDepthPct ?? 0) < config.minBreakdownDepthPct) {
-    setup.invalidationReason = `BREAKDOWN_TOO_SHALLOW: ${setup.breakdownDepthPct}% below PDL (min ${config.minBreakdownDepthPct}%)`;
+    setup.invalidationReason = `BREAKDOWN_TOO_SHALLOW: ${setup.breakdownDepthPct}% below ${name} (min ${config.minBreakdownDepthPct}%)`;
     note(setup, end, "INVALIDATED", setup.invalidationReason);
     return;
   }
@@ -460,7 +546,7 @@ function confirm(setup: PdlBfSetup, candle: PdlBfCandle, before: PdlBfCandle[], 
   setup.stopLoss = tickDown(candle.low, setup.contract.tickSize || 0.05);
   setup.entryWindowStart = end;
   setup.entryWindowEnd = end + intervalMs;
-  note(setup, end, "CONFIRMED", `Breakdown failure confirmed: ${istTimeLabel(candle.time)} candle closed ₹${round2(candle.close)} > PDL ₹${pdl} (O ${candle.open} H ${candle.high} L ${candle.low}); SL = candle low ₹${setup.stopLoss}`);
+  note(setup, end, "CONFIRMED", `Breakdown failure confirmed: ${istTimeLabel(candle.time)} candle closed ₹${round2(candle.close)} > ${name} ₹${pdl} (O ${candle.open} H ${candle.high} L ${candle.low}); SL = candle low ₹${setup.stopLoss}`);
 }
 
 function applyTrade(setup: PdlBfSetup, trade: TradeStatus, at: number) {
@@ -511,9 +597,10 @@ export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: 
   const checks: EntryCheck[] = [];
   const add = (label: string, passed: boolean) => { checks.push({ label, passed }); return passed; };
   const fail = (reason: string) => ({ ok: false as const, reason, checks });
-  const pdl = setup.levels.previousDayLow;
+  const pdl = setup.reference.level;
+  const riskReward = setup.reference.riskReward;
   const minutes = istMinutesOf(now);
-  if (!add("Setup confirmed by a completed candle close > PDL", (setup.state === "ENTRY_PENDING" || setup.state === "CONFIRMED") && setup.confirmation !== null && setup.confirmation.close > pdl)) return fail("NOT_CONFIRMED");
+  if (!add(`Setup confirmed by a completed candle close > ${LEVEL_NAMES[setup.reference.kind]}`, (setup.state === "ENTRY_PENDING" || setup.state === "CONFIRMED") && setup.confirmation !== null && setup.confirmation.close > pdl)) return fail("NOT_CONFIRMED");
   if (!add("Entry on the next candle (not the confirmation close)", setup.entryWindowStart !== null && setup.entryWindowEnd !== null && now >= setup.entryWindowStart && now < setup.entryWindowEnd)) return fail("OUTSIDE_ENTRY_CANDLE");
   if (!add(`Inside the entry window ${minutesToHhmm(config.entryStartMinutes)}-${minutesToHhmm(config.entryEndMinutes)} IST`, minutes >= config.entryStartMinutes && minutes <= config.entryEndMinutes)) return fail("OUTSIDE_TRADING_WINDOW");
   if (!add(`Daily trade cap (${limits.tradesToday}/${config.maxTradesPerDay})`, limits.tradesToday < config.maxTradesPerDay)) return fail("MAX_TRADES_PER_DAY");
@@ -535,7 +622,7 @@ export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: 
   if (!add(`Entry gap ${entryGapPct}% ≤ ${config.maxEntryGapPct}% above the confirmation close ₹${confirmClose}`, entryGapPct <= config.maxEntryGapPct)) return fail("ENTRY_GAP_TOO_LARGE");
   if (!add(`Entry ₹${entry} > stop-loss ₹${stop}`, entry > stop)) return fail("ENTRY_NOT_ABOVE_STOP");
   const riskPerUnit = round2(entry - stop);
-  const target = round2(Math.ceil((entry + riskPerUnit * config.riskReward) / tick - 1e-9) * tick);
+  const target = round2(Math.ceil((entry + riskPerUnit * riskReward) / tick - 1e-9) * tick);
   const lot = setup.contract.lotSize;
   if (!add("Lot size known", lot > 0)) return fail("NO_LOT_SIZE");
   // FR-08: quantity from the ₹ risk budget, rounded down to whole lots, capped by max lots and freeze qty.
@@ -552,7 +639,7 @@ export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: 
     ok: true,
     checks,
     plan: {
-      setupId: setup.setupId, entryReference: entry, stopLoss: stop, target, riskPerUnit, riskReward: config.riskReward, lots, quantity,
+      setupId: setup.setupId, entryReference: entry, stopLoss: stop, target, riskPerUnit, riskReward, lots, quantity,
       plannedRisk: round2(riskPerUnit * quantity), entryGapPct,
       maxEntry: round2(Math.floor(confirmClose * (1 + config.maxEntryGapPct / 100) / tick + 1e-9) * tick),
     },
