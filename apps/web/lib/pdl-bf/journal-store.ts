@@ -16,7 +16,7 @@ const CONFIG_DOC = ["settings", "pdlBfConfig"] as const;
 
 export type PdlBfSignalRecord = {
   setupId: string; tradingDate: string; underlying: string; symbol: string; optionType: string; strike: number; expiry: string;
-  previousDayLow: number; state: string; breakdownTime: string | null; breakdownPrice: number | null; lowestAfterBreakdown: number | null;
+  previousDayLow: number; levelKind?: "PDL" | "P4HL"; referenceLevel?: number; state: string; breakdownTime: string | null; breakdownPrice: number | null; lowestAfterBreakdown: number | null;
   confirmationTime: string | null; confirmation: { open: number; high: number; low: number; close: number; volume: number } | null;
   entryReferencePrice: number | null; stopLoss: number | null; target: number | null; invalidationReason: string | null; updatedAt: string;
 };

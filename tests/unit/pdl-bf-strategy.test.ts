@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  evaluateContract, pdlBfConfig, previousDayLevels, rankCandidates, selectStrikes, validateEntry,
+  evaluateAllLevels, evaluateContract, fourHourReferences, pdlBfConfig, previousDayLevels, rankCandidates, selectStrikes, validateEntry,
   type EntryQuote, type PdlBfCandle, type PdlBfContractInfo, type PdlBfSetup,
 } from "../../services/strategy/src/pdl-bf/pdl-bf-engine";
 import { journalCsv, journalEntryOnFill, journalExitUpdate, performanceStats, type PdlBfJournalEntry } from "../../services/strategy/src/pdl-bf/pdl-bf-journal";
@@ -268,7 +268,8 @@ describe("trade journal", () => {
 describe("backtest", () => {
   it("enters at the next candle's open, assumes the stop first when one candle touches both, and nets costs", () => {
     const rows: Array<[number, number, number, number]> = [...BREAK_AND_RECOVER, [105, 106, 104, 105], [105, 125, 97, 110]];
-    const result = backtestPdlBf({ contracts: [{ contract, candles: [...previousSession(), ...today(rows)] }], config });
+    // PDL only here (today's prices sit under the previous 4H low too; that level is tested below).
+    const result = backtestPdlBf({ contracts: [{ contract, candles: [...previousSession(), ...today(rows)] }], config: pdlBfConfig({ ...config, fourHourEnabled: false }) });
     expect(result).toMatchObject({ breakdowns: 1, confirmedSetups: 1 });
     expect(result.trades).toHaveLength(1);
     const trade = result.trades[0];
@@ -294,9 +295,9 @@ describe("live runner → Smart Scalper → journal", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  async function harness(rows: Array<[number, number, number, number]>, ltp: number, opts: { chainAge?: number; blocked?: string | null } = {}) {
+  async function harness(rows: Array<[number, number, number, number]>, ltp: number, opts: { chainAge?: number; blocked?: string | null; candles?: PdlBfCandle[] } = {}) {
     const runner = await import("../../apps/web/lib/pdl-bf/runner");
-    const candles = [...previousSession(), ...today(rows)];
+    const candles = opts.candles ?? [...previousSession(), ...today(rows)];
     runner.configurePdlBfRunner({
       origin: "http://test",
       deps: {
@@ -317,12 +318,16 @@ describe("live runner → Smart Scalper → journal", () => {
     const result = await runner.runPdlBf("NIFTY");
     expect(result.placed).toBe(true);
     expect(result.position).toMatchObject({ stop: 98, trail: { rule: "PDL_BF" } });
+    // The previous-day-low setup keeps its 1:2 target (re-derived from the actual fill).
+    const fill = result.position!.entry;
+    expect(result.position!.target).toBeCloseTo(fill + 2 * (fill - 98), 1);
     // Duplicate: the same setup is never placed twice.
     expect((await runner.runPdlBf("NIFTY")).placed).toBe(false);
     const dashboard = await runner.pdlBfDashboard();
     expect(dashboard.journal).toHaveLength(1);
-    expect(dashboard.journal[0]).toMatchObject({ status: "OPEN", previousDayLow: 100, confirmationLow: 98, stopLoss: 98, entryReferencePrice: 105 });
-    expect(dashboard.performance).toMatchObject({ today: { breakdowns: 1, confirmed: 1 } });
+    expect(dashboard.journal[0]).toMatchObject({ status: "OPEN", levelKind: "PDL", referenceLevel: 100, previousDayLow: 100, confirmationLow: 98, stopLoss: 98, entryReferencePrice: 105 });
+    // Two breakdowns: the PDL (100, recovered) and the previous 4H low (118, still below it); one confirmed.
+    expect(dashboard.performance).toMatchObject({ today: { breakdowns: 2, confirmed: 1 } });
     // Target exit → the journal row is closed with the exit premium, time, P&L and charges.
     const { getScalper } = await import("../../apps/web/lib/scalper-instance");
     vi.setSystemTime(ist(DAY, "09:50"));
@@ -354,6 +359,151 @@ describe("live runner → Smart Scalper → journal", () => {
     const runner = await harness(BREAK_AND_RECOVER, 105, { blocked: "KILL_SWITCH_ACTIVE: test" });
     expect((await runner.runPdlBf("NIFTY")).placed).toBe(false);
     expect((await runner.pdlBfDashboard()).journal).toHaveLength(0);
+  });
+});
+
+// ---- previous 4-hour candle low breakdown failure (1:1.5) -----------------------------------------
+// previousSession(): PDL 100 at 12:35 (morning 4H candle); its 13:15-15:30 4H candle's low is 118.
+// Today: breaks 118 at 09:20 (low 116), the 09:25 candle closes 122 > 118 (low 116.5); entry candle 09:30.
+const FOUR_H_BREAK_AND_RECOVER: Array<[number, number, number, number]> = [[125, 126, 120, 121], [121, 122, 116, 117], [117, 123, 116.5, 122]];
+/** Today 09:15-13:10 (48 candles) whose lowest low is `low` (at 11:00), then the given rows from 13:15. */
+function morningThen(low: number, rows: Array<[number, number, number, number]>): PdlBfCandle[] {
+  const morning = Array.from({ length: 48 }, (_, index) => ({ time: sec(ist(DAY, "09:15") + index * MIN5), open: 140, high: 144, low: index === 21 ? low : 136, close: 141, volume: 1000 }));
+  const after = rows.map(([open, high, low2, close], index) => ({ time: sec(ist(DAY, "13:15") + index * MIN5), open, high, low: low2, close, volume: 2000 }));
+  return [...morning, ...after];
+}
+
+describe("previous 4H candle low breakdown failure", () => {
+  const levels = () => levelsOf(previousSession());
+  it("before 13:15 the previous 4H candle is the previous session's 13:15-15:30 candle; from 13:15 it is today's 09:15-13:15", () => {
+    const morning = fourHourReferences(previousSession(), levels(), ist(DAY, "10:00"), config);
+    expect(morning).toHaveLength(1);
+    expect(morning[0]).toMatchObject({ kind: "P4HL", level: 118, riskReward: 1.5, from: ist(DAY, "09:15"), until: ist(DAY, "13:15") });
+    const afternoon = fourHourReferences([...previousSession(), ...morningThen(131, [])], levels(), ist(DAY, "13:20"), config);
+    expect(afternoon.map((item) => item.level)).toEqual([118, 131]);
+    expect(afternoon[1]).toMatchObject({ from: ist(DAY, "13:15"), until: ist(DAY, "15:30"), source: `4H ${DAY} 09:15-13:15` });
+    expect(fourHourReferences(previousSession(), levels(), ist(DAY, "10:00"), pdlBfConfig({ fourHourEnabled: false }))).toEqual([]);
+  });
+
+  it("a break below the previous 4H low and a completed close back above it confirms, with a 1:1.5 target", () => {
+    const setups = evaluateAllLevels({ contract, levels: levels(), candles: [...previousSession(), ...today(FOUR_H_BREAK_AND_RECOVER)], now: ist(DAY, "09:30"), config });
+    const pdl = setups.find((setup) => setup.reference.kind === "PDL")!;
+    const fourH = setups.find((setup) => setup.reference.kind === "P4HL")!;
+    expect(pdl.state).toBe("SCANNING"); // 100 was never touched
+    expect(fourH).toMatchObject({ state: "ENTRY_PENDING", stopLoss: 116.5, breakdownPrice: 116 });
+    expect(fourH.setupId).toMatch(/^P4HBF:/);
+    const decision = validateEntry(fourH, quote(123, ist(DAY, "09:30")), ist(DAY, "09:30"), config, limits);
+    // risk 6.5 → target 123 + 1.5 × 6.5 = 132.75
+    expect(decision.plan).toMatchObject({ entryReference: 123, stopLoss: 116.5, riskPerUnit: 6.5, riskReward: 1.5, target: 132.75 });
+  });
+
+  it("the afternoon 4H level: today's 09:15-13:15 low, only breakdowns from 13:15", () => {
+    const candles = [...previousSession(), ...morningThen(131, [[133, 134, 129, 130], [130, 135, 129.5, 134]])];
+    const setups = evaluateAllLevels({ contract, levels: levels(), candles, now: ist(DAY, "13:25"), config });
+    const afternoon = setups.find((setup) => setup.reference.kind === "P4HL" && setup.reference.level === 131)!;
+    expect(afternoon).toMatchObject({ state: "ENTRY_PENDING", stopLoss: 129.5, entryWindowStart: ist(DAY, "13:25") });
+    // The morning 4H level (118) was never broken, and its window closed at 13:15.
+    expect(setups.find((setup) => setup.reference.level === 118)?.state).toBe("SCANNING");
+  });
+
+  it("backtest takes a previous-4H-low trade at 1:1.5", () => {
+    const rows: Array<[number, number, number, number]> = [...FOUR_H_BREAK_AND_RECOVER, [123, 124, 122, 123], [123, 140, 122, 139]];
+    const result = backtestPdlBf({ contracts: [{ contract, candles: [...previousSession(), ...today(rows)] }], config });
+    expect(result.trades).toHaveLength(1);
+    expect(result.trades[0]).toMatchObject({ levelKind: "P4HL", referenceLevel: 118, outcome: "TARGET_HIT" });
+    expect(result.trades[0].riskReward).toBeCloseTo(1.5, 1);
+  });
+});
+
+describe("previous 4H low → live runner → Smart Scalper (paper)", () => {
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    delete (globalThis as { __tradepulseScalper?: unknown }).__tradepulseScalper;
+    (await import("../../apps/web/lib/pdl-bf/runner")).resetPdlBfRunner();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  function deps(candles: PdlBfCandle[], ltp: number) {
+    return {
+      chain: async () => ({ spot: 24800, expiry: contract.expiry, updatedAt: Date.now(), contracts: [{ ...live(ltp), volume: 100_000, openInterest: 10_000, freezeQuantity: 1800 }] }),
+      candles: async () => candles, now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
+    };
+  }
+
+  it("places a previous-4H-low breakdown failure on the scalper with a 1:1.5 target and journals it", async () => {
+    vi.setSystemTime(ist(DAY, "09:30") + 6_000);
+    const runner = await import("../../apps/web/lib/pdl-bf/runner");
+    runner.configurePdlBfRunner({ origin: "http://test", deps: deps([...previousSession(), ...today(FOUR_H_BREAK_AND_RECOVER)], 123) });
+    await runner.setPdlBfConfig({ minVolume: 0, strikesAroundAtm: 0, optionTypes: ["CE"] });
+    const result = await runner.runPdlBf("NIFTY");
+    expect(result.placed).toBe(true);
+    const position = result.position!;
+    expect(position).toMatchObject({ stop: 116.5, trail: { rule: "PDL_BF" } });
+    expect(position.target).toBeCloseTo(position.entry + 1.5 * (position.entry - 116.5), 1);
+    expect(result.summary).toMatch(/4H low ₹118/);
+    // It is on the scalper's book.
+    const { getScalper } = await import("../../apps/web/lib/scalper-instance");
+    expect((await getScalper().currentEngineTrade())?.label).toMatch(contract.symbol);
+    const dashboard = await runner.pdlBfDashboard();
+    expect(dashboard.journal[0]).toMatchObject({ status: "OPEN", levelKind: "P4HL", referenceLevel: 118, stopLoss: 116.5 });
+    expect(dashboard.signals[0]).toMatchObject({ levelKind: "P4HL", level: 118, riskReward: 1.5 });
+    expect(dashboard.journal[0].riskReward).toBeCloseTo(1.5, 1); // planned, from the actual fill
+    // The premium reaches the target → TARGET_HIT; realised R is just under 1.5 after exit slippage.
+    vi.setSystemTime(ist(DAY, "09:50"));
+    await getScalper().manage({ symbol: "NIFTY", spot: 24900, bars: [], contracts: [live(position.target!)] });
+    await vi.waitFor(async () => expect((await runner.pdlBfDashboard()).journal[0].status).toBe("CLOSED"));
+    const closed = (await runner.pdlBfDashboard()).journal[0];
+    expect(closed).toMatchObject({ outcome: "TARGET_HIT", exitReason: "TARGET_HIT", levelKind: "P4HL" });
+    expect(closed.rMultiple!).toBeGreaterThan(1.35);
+    expect(closed.rMultiple!).toBeLessThanOrEqual(1.5);
+  });
+
+  it("a contract confirming on both levels in the same candle is placed once", async () => {
+    // Previous session: PDL 100 and afternoon 4H low 100 too (one shared low at 14:00).
+    const prev = previousSession().map((candle, index) => (index >= 48 ? { ...candle, low: index === 57 ? 100 : candle.low } : candle));
+    vi.setSystemTime(ist(DAY, "09:30") + 6_000);
+    const runner = await import("../../apps/web/lib/pdl-bf/runner");
+    runner.configurePdlBfRunner({ origin: "http://test", deps: deps([...prev, ...today(BREAK_AND_RECOVER)], 105) });
+    await runner.setPdlBfConfig({ minVolume: 0, strikesAroundAtm: 0, optionTypes: ["CE"] });
+    const result = await runner.runPdlBf("NIFTY");
+    expect(result.placed).toBe(true);
+    expect(result.summary).toMatch(/PDL ₹100/); // the previous-day-low setup (1:2) is the one kept
+    expect((await runner.runPdlBf("NIFTY")).placed).toBe(false);
+    expect((await runner.pdlBfDashboard()).journal).toHaveLength(1);
+  });
+
+  it("auto-trader tick → /api/algo-trading PLACE_ON_SCALPER → runner → Smart Scalper, for PDL and for the previous 4H low", async () => {
+    const auto = await import("../../apps/web/lib/vwap-auto-trader");
+    const route = await import("../../apps/web/app/api/algo-trading/route");
+    const runner = await import("../../apps/web/lib/pdl-bf/runner");
+    const { getScalper } = await import("../../apps/web/lib/scalper-instance");
+    for (const [rows, ltp, stop, rr] of [[BREAK_AND_RECOVER, 105, 98, 2], [FOUR_H_BREAK_AND_RECOVER, 123, 116.5, 1.5]] as const) {
+      delete (globalThis as { __tradepulseScalper?: unknown }).__tradepulseScalper;
+      runner.resetPdlBfRunner();
+      auto.resetVwapAutoTrader();
+      vi.setSystemTime(ist(DAY, "09:30") + 6_000);
+      // The route hands PDL_BF to the runner; the runner's market data is the only stub.
+      runner.configurePdlBfRunner({ origin: "http://test", deps: deps([...previousSession(), ...today(rows as Array<[number, number, number, number]>)], ltp) });
+      await runner.setPdlBfConfig({ minVolume: 0, strikesAroundAtm: 0, optionTypes: ["CE"] });
+      const place = async (input: { underlying: string; riskReward: string; settings: unknown; strategy: string }) => {
+        const response = await route.POST(new Request("http://test/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "PLACE_ON_SCALPER", origin: "AUTO_TRADER", ...input }) }));
+        return { status: response.status, body: await response.json() as Record<string, unknown> };
+      };
+      auto.ensureVwapAutoTrader("http://test", { place: place as never, openTrade: () => getScalper().currentEngineTrade(), now: () => Date.now(), load: async () => ({ enabled: true, strategy: "PDL_BF", indices: ["NIFTY"], riskReward: "1:2", settings: {}, defaultsVersion: 99 }) as never, save: async () => undefined });
+      await auto.setVwapAutoTrader({ index: "NIFTY", enabled: true, strategy: "PDL_BF" });
+      const tick = await auto.vwapAutoTraderTick();
+      expect(tick, JSON.stringify(auto.vwapAutoTraderStatus().lastByIndex)).toMatchObject({ placed: "NIFTY" });
+      const open = await getScalper().currentEngineTrade();
+      expect(open).toMatchObject({ stop });
+      expect(open!.target!).toBeCloseTo(open!.entry + rr * (open!.entry - stop), 1);
+      expect(auto.vwapAutoTraderStatus().lastByIndex.NIFTY).toMatchObject({ status: "PLACED" });
+      // One trade at a time: the scalper exits it at its target before the next setup is taken.
+      vi.setSystemTime(ist(DAY, "09:50"));
+      const exit = await getScalper().manage({ symbol: "NIFTY", spot: 24900, bars: [], contracts: [live(open!.target!)] });
+      expect(exit.exited[0]).toMatchObject({ exitReason: "TARGET_HIT" });
+      expect(await getScalper().currentEngineTrade()).toBeNull();
+    }
+    auto.resetVwapAutoTrader();
   });
 });
 

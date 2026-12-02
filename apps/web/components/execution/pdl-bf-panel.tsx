@@ -8,15 +8,15 @@ import { useCallback, useEffect, useMemo, useState } from "react";
  * signals, open positions, strategy performance, the trade journal (CSV export) and alerts.
  */
 
-type Row = { underlying: string; symbol: string; optionType: string; strike: number; expiry: string; pdl: number | null; ltp: number | null; breakdownLow: number | null; state: string; note: string; updatedAt: string; previousSessionDate: string | null };
-type Signal = { setupId: string; symbol: string; optionType: string; strike: number; expiry: string; pdl: number; breakdownTime: string | null; breakdownPrice: number | null; lowestAfterBreakdown: number | null; breakdownDepthPct: number | null; confirmation: { time: string; open: number; high: number; low: number; close: number; volume: number } | null; entryReference: number | null; stopLoss: number | null; target: number | null; riskReward: number; validation: string; state: string };
+type Row = { underlying: string; symbol: string; optionType: string; strike: number; expiry: string; pdl: number | null; ltp: number | null; breakdownLow: number | null; state: string; note: string; updatedAt: string; previousSessionDate: string | null; p4hl?: number | null; levelKind?: string | null };
+type Signal = { setupId: string; symbol: string; optionType: string; strike: number; expiry: string; pdl: number; levelKind?: string; level?: number; breakdownTime: string | null; breakdownPrice: number | null; lowestAfterBreakdown: number | null; breakdownDepthPct: number | null; confirmation: { time: string; open: number; high: number; low: number; close: number; volume: number } | null; entryReference: number | null; stopLoss: number | null; target: number | null; riskReward: number; validation: string; state: string };
 type Position = { id: string; label: string; entry: number; value: number; stop: number | null; target: number | null; quantity: number; pnl: number; status: string; state: string; openedAt: string; underlying: string };
 type Journal = Record<string, string | number | null> & { tradeId: string; status: string; symbol: string };
 type Group = { trades: number; wins: number; netPnl: number; winRate: number };
 type Performance = {
   totalBreakdowns: number; confirmedSignals: number; today: { breakdowns: number; confirmed: number }; executedTrades: number; openTrades: number; winningTrades: number; losingTrades: number;
   winRate: number; averageWin: number; averageLoss: number; profitFactor: number | null; grossPnl: number; charges: number; netPnl: number; maxDrawdown: number; maxConsecutiveLosses: number;
-  averageHoldingMinutes: number; averageR: number; byOptionType: Record<string, Group>; byExpiry: Record<string, Group>; byWeekday: Record<string, Group>; byOutcome: Record<string, number>;
+  averageHoldingMinutes: number; averageR: number; byOptionType: Record<string, Group>; byExpiry: Record<string, Group>; byWeekday: Record<string, Group>; byOutcome: Record<string, number>; byLevel?: Record<string, Group>;
 };
 type Alert = { at: string; level: string; type: string; text: string };
 type Config = Record<string, unknown> & { underlyings: string[]; optionTypes: string[]; entryStartMinutes: number; entryEndMinutes: number };
@@ -30,6 +30,8 @@ const n = (value: unknown, digits = 2) => { const num = Number(value); return va
 const ist = (iso: unknown, withDate = false) => { const ms = Date.parse(String(iso ?? "")); if (!Number.isFinite(ms)) return "--"; const text = new Date(ms + 330 * 60_000).toISOString(); return withDate ? `${text.slice(5, 10)} ${text.slice(11, 16)}` : text.slice(11, 16); };
 const tone = (value: unknown) => (Number(value) > 0 ? "gain" : Number(value) < 0 ? "loss" : "");
 const hhmm = (minutes: unknown) => { if (typeof minutes === "string" && minutes.includes(":")) return minutes; const m = Number(minutes); return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; };
+/** Which level a setup / trade came from (older rows predate the 4H level and are PDL). */
+const LEVEL_LABEL = (kind: unknown) => (kind === "P4HL" ? "4H low" : "PDL");
 const STATE_TONE: Record<string, string> = { WAITING_FOR_RECOVERY: "warning", BREAKDOWN_DETECTED: "warning", CONFIRMED: "gain", ENTRY_PENDING: "gain", POSITION_OPEN: "gain", TARGET_HIT: "gain", STOPLOSS_HIT: "loss", INVALIDATED: "loss", EXPIRED: "", EXCLUDED: "" };
 
 const FIELDS: Array<{ key: string; label: string; step?: number; hint: string }> = [
@@ -108,9 +110,9 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
     <article className={embedded ? "pdl-bf pdl-bf-embedded" : "mi-card pdl-bf"}>
       <header className="pdl-bf-head">
         <div>
-          {embedded ? null : <><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · 1:{String(data?.config?.riskReward ?? 2)}</span>
+          {embedded ? null : <><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:{String(data?.config?.riskReward ?? 2)} · 4H 1:{String(data?.config?.fourHourRiskReward ?? 1.5)}</span>
           <h2>PDL-BF · Previous Day Low Breakdown Failure</h2></>}
-          <p className="mi-note">Each option contract&apos;s own previous-day low. Breach below PDL → wait (no entry) → a completed 5m candle closes strictly above PDL → BUY on the next candle · SL = confirmation candle low · target = entry + 2 × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:15.</p>
+          <p className="mi-note">Each option contract&apos;s own lows: the previous-day low (PDL, target 1:{String(data?.config?.riskReward ?? 2)}){data?.config?.fourHourEnabled === false ? "" : <> and the previous 4-hour candle&apos;s low (4H candles 09:15-13:15 and 13:15-15:30, target 1:{String(data?.config?.fourHourRiskReward ?? 1.5)})</>}. Breach below the level → wait (no entry) → a completed 5m candle closes strictly above it → BUY on the next candle via the Smart Scalper · SL = confirmation candle low · target = entry + R:R × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:15.</p>
         </div>
         <div className="pdl-bf-auto">
           {INDICES.map((underlying) => (
@@ -141,6 +143,8 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
           <label>Entry until<input type="time" value={hhmm(draft.entryEndMinutes)} onChange={(event) => setDraft({ ...draft, entryEndMinutes: event.target.value as unknown as number })} /></label>
           <label title="When several contracts confirm together">Ranking<select value={String(draft.ranking)} onChange={(event) => setDraft({ ...draft, ranking: event.target.value })}>{["RELATIVE_VOLUME", "VOLUME", "SPREAD", "RECOVERY_STRENGTH", "BREAKDOWN_DEPTH", "RECOVERY_SPEED", "OPEN_INTEREST"].map((item) => <option key={item}>{item}</option>)}</select></label>
           <label>Option types<select value={draft.optionTypes.join("+")} onChange={(event) => setDraft({ ...draft, optionTypes: event.target.value.split("+") })}><option value="CE+PE">CE and PE</option><option value="CE">CE only</option><option value="PE">PE only</option></select></label>
+          <label title="Also trade breakdown failures of the previous 4-hour candle's low">Previous 4H low<select value={draft.fourHourEnabled === false ? "0" : "1"} onChange={(event) => setDraft({ ...draft, fourHourEnabled: event.target.value === "1" })}><option value="1">Traded</option><option value="0">Off</option></select></label>
+          <label title="Target = entry + this × risk, for previous-4H-low setups">4H target R:R<input type="number" step={0.25} value={String(draft.fourHourRiskReward ?? 1.5)} onChange={(event) => setDraft({ ...draft, fourHourRiskReward: event.target.value === "" ? "" : Number(event.target.value) })} /></label>
           <label title="Disabled by default: one setup per contract per day">Re-entry<select value={draft.reEntry ? "1" : "0"} onChange={(event) => setDraft({ ...draft, reEntry: event.target.value === "1" })}><option value="0">Disabled</option><option value="1">Enabled</option></select></label>
           <label title="A candle that dips below PDL and closes back above it confirms itself (the breach came first, intrabar)">Same-candle sweep<select value={draft.allowSameCandleConfirmation ? "1" : "0"} onChange={(event) => setDraft({ ...draft, allowSameCandleConfirmation: event.target.value === "1" })}><option value="1">Confirms</option><option value="0">Needs a later candle</option></select></label>
           <label title="Indices scanned on this page while auto-execute is off">Scan<select value={draft.underlyings.join("+")} onChange={(event) => setDraft({ ...draft, underlyings: event.target.value.split("+") })}>{["NIFTY", "BANKNIFTY", "SENSEX", "NIFTY+BANKNIFTY", "NIFTY+BANKNIFTY+SENSEX"].map((item) => <option key={item} value={item}>{item.replaceAll("+", ", ")}</option>)}</select></label>
@@ -158,14 +162,14 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
       {tab === "Scanner" ? (
         <>
           <p className="mi-note">{rows.length ? `${rows.length} contracts · ${Object.entries(counts).map(([state, count]) => `${state.replaceAll("_", " ").toLowerCase()} ${count}`).join(" · ")} · scanned ${ist(data?.lastScanAt?.[index])} IST` : "No scan yet for this index (needs market hours and the Groww feed)."}</p>
-          <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Type</th><th>Strike</th><th>Expiry</th><th>PDL</th><th>LTP</th><th>Breakdown low</th><th>State</th><th>Updated</th><th>Note</th></tr></thead>
-            <tbody>{rows.map((row) => <tr key={row.symbol}><td>{row.optionType}</td><td>{row.strike}</td><td>{row.expiry}</td><td>{n(row.pdl)}</td><td className={row.pdl && row.ltp ? (row.ltp < row.pdl ? "loss" : "") : ""}>{n(row.ltp)}</td><td>{n(row.breakdownLow)}</td><td className={STATE_TONE[row.state] ?? ""}>{row.state.replaceAll("_", " ")}</td><td>{ist(row.updatedAt)}</td><td className="pdl-bf-note">{row.note}</td></tr>)}</tbody></table></div>
+          <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Type</th><th>Strike</th><th>Expiry</th><th>PDL</th><th>4H low</th><th>LTP</th><th>Breakdown low</th><th>State</th><th>Updated</th><th>Note</th></tr></thead>
+            <tbody>{rows.map((row) => <tr key={row.symbol}><td>{row.optionType}</td><td>{row.strike}</td><td>{row.expiry}</td><td>{n(row.pdl)}</td><td>{n(row.p4hl)}</td><td className={row.ltp && ((row.pdl && row.ltp < row.pdl) || (row.p4hl && row.ltp < row.p4hl)) ? "loss" : ""}>{n(row.ltp)}</td><td>{n(row.breakdownLow)}</td><td className={STATE_TONE[row.state] ?? ""}>{row.state.replaceAll("_", " ")}{row.levelKind && row.state !== "SCANNING" && row.state !== "EXCLUDED" ? <small> ({LEVEL_LABEL(row.levelKind)})</small> : null}</td><td>{ist(row.updatedAt)}</td><td className="pdl-bf-note">{row.note}</td></tr>)}</tbody></table></div>
         </>
       ) : null}
 
       {tab === "Signals" ? (
-        <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Contract</th><th>PDL</th><th>Breakdown</th><th>Low after</th><th>Confirmation (O/H/L/C)</th><th>At</th><th>Entry ref</th><th>SL</th><th>Target</th><th>R:R</th><th>State</th><th>Validation</th></tr></thead>
-          <tbody>{(data?.signals ?? []).map((signal) => <tr key={signal.setupId}><td>{signal.symbol}</td><td>{n(signal.pdl)}</td><td>{ist(signal.breakdownTime)} @ {n(signal.breakdownPrice)}</td><td>{n(signal.lowestAfterBreakdown)} <small>({n(signal.breakdownDepthPct)}%)</small></td><td>{signal.confirmation ? `${n(signal.confirmation.open)} / ${n(signal.confirmation.high)} / ${n(signal.confirmation.low)} / ${n(signal.confirmation.close)}` : "--"}</td><td>{ist(signal.confirmation?.time)}</td><td>{n(signal.entryReference)}</td><td className="loss">{n(signal.stopLoss)}</td><td className="gain">{n(signal.target)}</td><td>1:{signal.riskReward}</td><td className={STATE_TONE[signal.state] ?? ""}>{signal.state.replaceAll("_", " ")}</td><td className="pdl-bf-note">{signal.validation}</td></tr>)}</tbody></table>
+        <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Contract</th><th>Level</th><th>Breakdown</th><th>Low after</th><th>Confirmation (O/H/L/C)</th><th>At</th><th>Entry ref</th><th>SL</th><th>Target</th><th>R:R</th><th>State</th><th>Validation</th></tr></thead>
+          <tbody>{(data?.signals ?? []).map((signal) => <tr key={signal.setupId}><td>{signal.symbol}</td><td>{LEVEL_LABEL(signal.levelKind)} {n(signal.level ?? signal.pdl)}</td><td>{ist(signal.breakdownTime)} @ {n(signal.breakdownPrice)}</td><td>{n(signal.lowestAfterBreakdown)} <small>({n(signal.breakdownDepthPct)}%)</small></td><td>{signal.confirmation ? `${n(signal.confirmation.open)} / ${n(signal.confirmation.high)} / ${n(signal.confirmation.low)} / ${n(signal.confirmation.close)}` : "--"}</td><td>{ist(signal.confirmation?.time)}</td><td>{n(signal.entryReference)}</td><td className="loss">{n(signal.stopLoss)}</td><td className="gain">{n(signal.target)}</td><td>1:{signal.riskReward}</td><td className={STATE_TONE[signal.state] ?? ""}>{signal.state.replaceAll("_", " ")}</td><td className="pdl-bf-note">{signal.validation}</td></tr>)}</tbody></table>
           {!data?.signals.length ? <p className="mi-note">No confirmed breakdown failures today.</p> : null}</div>
       ) : null}
 
@@ -188,7 +192,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
             <span>Max drawdown <b className="loss">₹{n(perf.maxDrawdown)}</b> <small>{perf.maxConsecutiveLosses} losses in a row max</small></span>
             <span>Avg holding <b>{n(perf.averageHoldingMinutes, 1)} min</b></span>
           </div>
-          {[["CE vs PE", perf.byOptionType], ["By weekday", perf.byWeekday], ["By expiry", perf.byExpiry]].map(([label, groups]) => (
+          {[["PDL vs 4H low", perf.byLevel ?? {}], ["CE vs PE", perf.byOptionType], ["By weekday", perf.byWeekday], ["By expiry", perf.byExpiry]].map(([label, groups]) => (
             <p key={String(label)} className="mi-note"><b>{String(label)}:</b> {Object.entries(groups as Record<string, Group>).map(([key, group]) => `${key} ${group.trades} trades, ${group.winRate}% win, ₹${n(group.netPnl)}`).join(" · ") || "no closed trades yet"}</p>
           ))}
         </div>
@@ -197,10 +201,10 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
       {tab === "Journal" ? (
         <>
           <p className="mi-note">Every PDL-BF trade: premiums, times (IST), P&amp;L and charges. <a href="/api/pdl-bf?format=csv" download>Download CSV</a></p>
-          <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Date</th><th>Contract</th><th>PDL</th><th>Breakdown</th><th>Confirm O/H/L/C</th><th>Entry</th><th>Qty</th><th>SL</th><th>Target</th><th>Exit</th><th>Reason</th><th>High / low</th><th>Gross</th><th>Charges</th><th>Net</th><th>R</th><th>Hold</th></tr></thead>
+          <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Date</th><th>Contract</th><th>Level</th><th>Breakdown</th><th>Confirm O/H/L/C</th><th>Entry</th><th>Qty</th><th>SL</th><th>Target</th><th>Exit</th><th>Reason</th><th>High / low</th><th>Gross</th><th>Charges</th><th>Net</th><th>R</th><th>Hold</th></tr></thead>
             <tbody>{(data?.journal ?? []).map((row) => (
               <tr key={row.tradeId}>
-                <td>{String(row.tradingDate ?? "")}</td><td>{row.symbol}</td><td>{n(row.previousDayLow)}</td>
+                <td>{String(row.tradingDate ?? "")}</td><td>{row.symbol}</td><td>{LEVEL_LABEL(row.levelKind)} {n(row.referenceLevel ?? row.previousDayLow)}</td>
                 <td>{ist(row.breakdownTime)} @ {n(row.breakdownPrice)} <small>low {n(row.lowestAfterBreakdown)}</small></td>
                 <td>{ist(row.confirmationTime)} · {n(row.confirmationOpen)}/{n(row.confirmationHigh)}/{n(row.confirmationLow)}/{n(row.confirmationClose)}</td>
                 <td>{ist(row.entryTime)} @ ₹{n(row.entryPrice)} <small>sig {n(row.entryReferencePrice)}</small></td><td>{n(row.quantity, 0)}</td>

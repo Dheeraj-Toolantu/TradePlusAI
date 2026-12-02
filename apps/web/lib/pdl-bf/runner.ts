@@ -1,5 +1,5 @@
 import {
-  evaluateContract, istDateOf, istMinutesOf, istTimeLabel, minutesToHhmm, normaliseCandles, optionCharges, pdlBfConfig, previousDayLevels, rankCandidates, selectStrikes, validateEntry,
+  evaluateAllLevels, fourHourReferences, istDateOf, LEVEL_NAMES, istMinutesOf, istTimeLabel, minutesToHhmm, normaliseCandles, optionCharges, pdlBfConfig, previousDayLevels, rankCandidates, selectStrikes, validateEntry,
   type EntryQuote, type PdlBfCandle, type PdlBfConfig, type PdlBfContractInfo, type PdlBfSetup, type PdlBfState, type PreviousDayLevels, type TradeStatus,
 } from "../../../../services/strategy/src/pdl-bf/pdl-bf-engine";
 import { journalEntryOnFill, journalExitUpdate, performanceStats, type PdlBfJournalEntry } from "../../../../services/strategy/src/pdl-bf/pdl-bf-journal";
@@ -13,7 +13,9 @@ import * as store from "./journal-store";
  * Live PDL-BF runner (paper): scans each index's option contracts, keeps every contract's setup
  * state, and places a confirmed breakdown failure on the paper Smart Scalper at the start of the
  * next 5-minute candle. Called by the server-side auto-trader after every 1-minute close (and by
- * the dashboard for a read-only scan). The scalper then manages the fixed stop / 1:2 target, and
+ * the dashboard for a read-only scan). Two levels per contract: the previous day low (target 1:2) and
+ * the previous 4-hour candle's low (target 1:1.5); a breakdown failure of either is placed on the
+ * scalper with its own R:R. The scalper then manages the fixed stop / target, and
  * every trade is written to the PDL-BF journal with its premiums, times and P&L.
  */
 
@@ -32,9 +34,15 @@ export type PdlBfAlert = { at: string; level: "INFO" | "WARN" | "HIGH"; type: st
 export type ScannerRow = {
   underlying: string; symbol: string; optionType: "CE" | "PE"; strike: number; expiry: string; pdl: number | null; pdh: number | null; pdc: number | null;
   previousSessionDate: string | null; ltp: number | null; breakdownLow: number | null; state: PdlBfState | "EXCLUDED"; note: string; setupId: string | null; updatedAt: string;
+  /** The previous-4H-candle low in force now (null before it is known / when off). */
+  p4hl: number | null;
+  /** Which level the row's state belongs to. */
+  levelKind: "PDL" | "P4HL" | null;
 };
 export type ConfirmedSignal = {
   setupId: string; underlying: string; symbol: string; optionType: "CE" | "PE"; strike: number; expiry: string; pdl: number;
+  /** PDL or P4HL, and the level that broke and recovered. */
+  levelKind: "PDL" | "P4HL"; level: number;
   breakdownTime: string | null; breakdownPrice: number | null; lowestAfterBreakdown: number | null; breakdownDepthPct: number | null;
   confirmation: { time: string; open: number; high: number; low: number; close: number; volume: number } | null;
   entryReference: number | null; stopLoss: number | null; target: number | null; riskReward: number; validation: string; state: PdlBfState;
@@ -61,6 +69,11 @@ const fresh = (): State => ({
 });
 const state = (holder.__tradepulsePdlBf ??= fresh());
 const PDL_BF_INDICES = new Set(["NIFTY", "BANKNIFTY", "SENSEX"]);
+const ACTIVE: PdlBfState[] = ["BREAKDOWN_DETECTED", "WAITING_FOR_RECOVERY", "CONFIRMED", "ENTRY_PENDING", "POSITION_OPEN"];
+/** The scanner shows one row per contract: its most advanced setup across both levels. */
+const PRIORITY: Partial<Record<PdlBfState, number>> = { POSITION_OPEN: 6, ENTRY_PENDING: 5, CONFIRMED: 4, WAITING_FOR_RECOVERY: 3, BREAKDOWN_DETECTED: 2 };
+const headline = (setups: PdlBfSetup[]) => setups.reduce((best, setup) => ((PRIORITY[setup.state] ?? 0) > (PRIORITY[best.state] ?? 0) || ((PRIORITY[setup.state] ?? 0) === (PRIORITY[best.state] ?? 0) && (PRIORITY[setup.state] ?? 0) > 0 && (setup.events.at(-1)?.at ?? 0) > (best.events.at(-1)?.at ?? 0)) ? setup : best), setups[0]);
+const levelName = (setup: PdlBfSetup) => LEVEL_NAMES[setup.reference.kind];
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const norm = (value: string) => value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 const optionTypeOf = (row: ChainRow): "CE" | "PE" => (row.contract === "PUT" ? "PE" : "CE");
@@ -145,22 +158,23 @@ function trackTransitions(underlying: string, setup: PdlBfSetup, ltp: number | n
   const key = setup.setupId;
   const before = state.lastStates.get(key);
   const c = setup.contract;
-  const base = { underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.levels.previousDayLow, price: ltp, state: setup.state };
+  const base = { underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.reference.level, price: ltp, state: setup.state };
+  const name = levelName(setup);
   if (before === setup.state) return;
   state.lastStates.set(key, setup.state);
   if (setup.breakdownTime !== null && !state.counters.breakdowns.has(key)) {
     state.counters.breakdowns.add(key);
-    alert({ ...base, level: "INFO", type: "BREAKDOWN", state: "BREAKDOWN_DETECTED", price: setup.breakdownPrice, text: `PDL breakdown: ${c.symbol} traded ₹${setup.breakdownPrice} below its PDL ₹${setup.levels.previousDayLow} at ${istTimeLabel(setup.breakdownTime)}. No entry; recovery monitoring started.` });
+    alert({ ...base, level: "INFO", type: "BREAKDOWN", state: "BREAKDOWN_DETECTED", price: setup.breakdownPrice, text: `${name} breakdown: ${c.symbol} traded ₹${setup.breakdownPrice} below its ${name} ₹${setup.reference.level} at ${istTimeLabel(setup.breakdownTime)}. No entry; recovery monitoring started.` });
   }
   if (setup.confirmation && !state.counters.confirmed.has(key)) {
     state.counters.confirmed.add(key);
-    alert({ ...base, level: "INFO", type: "CONFIRMED", state: "CONFIRMED", price: setup.confirmation.close, text: `Breakdown failure confirmed: ${c.symbol} ${istTimeLabel(setup.confirmation.time)} candle closed ₹${setup.confirmation.close} > PDL ₹${setup.levels.previousDayLow}. SL ₹${setup.stopLoss}; entry on the next candle.` });
+    alert({ ...base, level: "INFO", type: "CONFIRMED", state: "CONFIRMED", price: setup.confirmation.close, text: `Breakdown failure confirmed: ${c.symbol} ${istTimeLabel(setup.confirmation.time)} candle closed ₹${setup.confirmation.close} > ${name} ₹${setup.reference.level}. SL ₹${setup.stopLoss}; entry on the next candle, target 1:${setup.reference.riskReward}.` });
   }
   if (setup.state === "INVALIDATED" || setup.state === "EXPIRED") alert({ ...base, level: "WARN", type: setup.state, text: `${c.symbol} setup ${setup.state.toLowerCase()}: ${setup.invalidationReason ?? setup.events.at(-1)?.text ?? ""}` });
   if (setup.breakdownTime !== null) {
     void store.saveSignal({
       setupId: setup.setupId, tradingDate: setup.levels.tradingDate, underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry,
-      previousDayLow: setup.levels.previousDayLow, state: setup.state, breakdownTime: new Date(setup.breakdownTime).toISOString(), breakdownPrice: setup.breakdownPrice,
+      previousDayLow: setup.levels.previousDayLow, levelKind: setup.reference.kind, referenceLevel: setup.reference.level, state: setup.state, breakdownTime: new Date(setup.breakdownTime).toISOString(), breakdownPrice: setup.breakdownPrice,
       lowestAfterBreakdown: setup.lowestAfterBreakdown, confirmationTime: setup.confirmation ? new Date(setup.confirmation.time).toISOString() : null,
       confirmation: setup.confirmation ? { open: setup.confirmation.open, high: setup.confirmation.high, low: setup.confirmation.low, close: setup.confirmation.close, volume: setup.confirmation.volume } : null,
       entryReferencePrice: null, stopLoss: setup.stopLoss, target: null, invalidationReason: setup.invalidationReason, updatedAt: new Date(deps().now()).toISOString(),
@@ -193,7 +207,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   // FR-01: the universe (ATM ± N strikes, CE and PE) plus every contract with a live setup.
   const rows = chain.contracts.filter((row) => row.symbol && row.strike > 0 && (!row.expiry || row.expiry >= state.date));
   const universe = selectStrikes<{ row: ChainRow; strike: number; optionType: "CE" | "PE" }>(rows.map((row) => ({ row, strike: row.strike, optionType: optionTypeOf(row) })), chain.spot, config).map((item) => item.row);
-  const active = [...state.setups.entries()].filter(([symbol, setups]) => !universe.some((row) => row.symbol === symbol) && ["BREAKDOWN_DETECTED", "WAITING_FOR_RECOVERY", "CONFIRMED", "ENTRY_PENDING", "POSITION_OPEN"].includes(setups.at(-1)?.state ?? "")).map(([symbol]) => rows.find((row) => row.symbol === symbol)).filter((row): row is ChainRow => Boolean(row));
+  const active = [...state.setups.entries()].filter(([symbol, setups]) => !universe.some((row) => row.symbol === symbol) && setups.some((setup) => ACTIVE.includes(setup.state))).map(([symbol]) => rows.find((row) => row.symbol === symbol)).filter((row): row is ChainRow => Boolean(row));
   const scan = [...universe, ...active];
   const history = await mapLimit(scan, 4, async (row) => ({ row, candles: await candlesFor(row.symbol, now) }));
   // The previous session is the one the liquid contracts traded: the latest earlier date seen.
@@ -216,44 +230,51 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
       }
     }
     const base = { underlying, symbol: row.symbol, optionType, strike: row.strike, expiry: row.expiry, ltp: row.premium || null, updatedAt: new Date(now).toISOString() };
-    if ("excluded" in levels) { scanner.push({ ...base, pdl: null, pdh: null, pdc: null, previousSessionDate: null, breakdownLow: null, state: "EXCLUDED", note: levels.excluded, setupId: null }); continue; }
-    const setups = evaluateContract({ contract: info, levels, candles, now, ltp: row.premium > 0 ? { price: row.premium, at: chain.updatedAt } : null, config, trades: tradesFor(row.symbol) });
+    if ("excluded" in levels) { scanner.push({ ...base, pdl: null, pdh: null, pdc: null, previousSessionDate: null, breakdownLow: null, state: "EXCLUDED", note: levels.excluded, setupId: null, p4hl: null, levelKind: null }); continue; }
+    // Both levels: the previous day low and the previous 4H candle's low (each its own setup and R:R).
+    const setups = evaluateAllLevels({ contract: info, levels, candles, now, ltp: row.premium > 0 ? { price: row.premium, at: chain.updatedAt } : null, config, trades: tradesFor(row.symbol) });
     state.setups.set(row.symbol, setups);
-    const setup = setups.at(-1)!;
-    trackTransitions(underlying, setup, row.premium || null);
+    const setup = headline(setups);
+    const p4hl = fourHourReferences(candles, levels, now, config).at(-1)?.level ?? null;
+    for (const item of setups) trackTransitions(underlying, item, row.premium || null);
     for (const item of setups) if (item.confirmation) state.signals.set(item.setupId, signalOf(underlying, item));
     const near = setup.state === "SCANNING" && row.premium > 0 && row.premium <= levels.previousDayLow * 1.02;
     if (near && state.lastStates.get(`${setup.setupId}:near`) !== "1") {
       state.lastStates.set(`${setup.setupId}:near`, "1");
       alert({ level: "INFO", type: "APPROACHING_PDL", underlying, symbol: row.symbol, optionType, strike: row.strike, expiry: row.expiry, pdl: levels.previousDayLow, price: row.premium, state: setup.state, text: `${row.symbol} ₹${row.premium} is within 2% of its PDL ₹${levels.previousDayLow}.` });
     }
-    scanner.push({ ...base, pdl: levels.previousDayLow, pdh: levels.previousDayHigh, pdc: levels.previousDayClose, previousSessionDate: levels.previousSessionDate, breakdownLow: setup.lowestAfterBreakdown === null ? null : round2(setup.lowestAfterBreakdown), state: setup.state, note: setup.events.at(-1)?.text ?? (near ? "Approaching PDL" : ""), setupId: setup.setupId });
-    if (setup.state === "ENTRY_PENDING") pending.push({ setup, row, quote: { ltp: row.premium, bid: row.bid, ask: row.ask, volume: row.volume, openInterest: row.openInterest, at: chain.updatedAt } });
+    scanner.push({ ...base, pdl: levels.previousDayLow, pdh: levels.previousDayHigh, pdc: levels.previousDayClose, previousSessionDate: levels.previousSessionDate, breakdownLow: setup.lowestAfterBreakdown === null ? null : round2(setup.lowestAfterBreakdown), state: setup.state, note: setup.events.at(-1)?.text ?? (near ? "Approaching PDL" : ""), setupId: setup.setupId, p4hl, levelKind: setup.reference.kind });
+    // Every setup in its entry candle, whichever level it came from, goes to the scalper.
+    for (const item of setups) if (item.state === "ENTRY_PENDING") pending.push({ setup: item, row, quote: { ltp: row.premium, bid: row.bid, ask: row.ask, volume: row.volume, openInterest: row.openInterest, at: chain.updatedAt } });
   }
   state.scanner.set(underlying, scanner.sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType)));
 
   const watching = scanner.filter((row) => row.state === "WAITING_FOR_RECOVERY" || row.state === "BREAKDOWN_DETECTED");
+  // One contract can confirm on both levels at once: one candidate per contract and entry candle
+  // (the previous-day-low setup comes first in evaluation order, so it is the one kept).
+  const seen = new Set<string>();
+  const candidates = pending.filter((item) => { const key = `${item.row.symbol}:${item.setup.entryWindowStart}`; if (seen.has(key)) return false; seen.add(key); return true; });
   const waitText = `PDL-BF ${underlying}: ${scanner.filter((row) => row.state !== "EXCLUDED").length} contracts scanned, ${watching.length} in breakdown awaiting recovery${watching.length ? ` (${watching.slice(0, 3).map((row) => row.symbol).join(", ")})` : ""}`;
-  if (!pending.length) return { placed: false, waiting: true, summary: waitText };
-  if (!options.place) return { placed: false, waiting: true, summary: `${waitText}; ${pending.length} confirmed setup(s) in their entry candle (auto-execute is off)` };
+  if (!candidates.length) return { placed: false, waiting: true, summary: waitText };
+  if (!options.place) return { placed: false, waiting: true, summary: `${waitText}; ${candidates.length} confirmed setup(s) in their entry candle (auto-execute is off)` };
 
   const blocked = deps().safety().blocked;
   if (blocked) {
-    for (const item of pending) noteValidation(underlying, item.setup, `Entry blocked: ${blocked}`);
+    for (const item of candidates) noteValidation(underlying, item.setup, `Entry blocked: ${blocked}`);
     return { placed: false, waiting: false, error: blocked, summary: "" };
   }
   const scalper = getScalper();
   const open = await scalper.currentEngineTrade();
   if (open) {
-    for (const item of pending) noteValidation(underlying, item.setup, `Skipped: a trade is already open (${open.label})`);
+    for (const item of candidates) noteValidation(underlying, item.setup, `Skipped: a trade is already open (${open.label})`);
     return { placed: false, waiting: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${open.label}): PDL-BF waits until it exits.`, summary: "" };
   }
   const stats = await scalper.ruleStats("PDL_BF");
   // Section 7: rank simultaneous confirmations (logged); ranking never overrides the risk checks.
-  const ranked = rankCandidates(pending.map(({ setup, quote }) => ({ setup, quote })), config.ranking);
+  const ranked = rankCandidates(candidates.map(({ setup, quote }) => ({ setup, quote })), config.ranking);
   const reasons: string[] = [];
   for (const [rank, candidate] of ranked.entries()) {
-    const row = pending.find((item) => item.setup.setupId === candidate.setup.setupId)!.row;
+    const row = candidates.find((item) => item.setup.setupId === candidate.setup.setupId)!.row;
     const decision = validateEntry(candidate.setup, candidate.quote, now, config, { tradesToday: stats.trades, realizedToday: stats.realized, availableFunds: deps().availableFunds() });
     if (!decision.ok) {
       reasons.push(`${row.symbol}: ${decision.reason}`);
@@ -265,17 +286,20 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     const lot = row.lotSize;
     const exchange = underlying === "SENSEX" ? "BSE" : "NSE";
     const chargesPerLotAtStop = optionCharges(plan.entryReference, plan.stopLoss, lot, exchange);
+    const setup = candidate.setup;
+    const rr = setup.reference.riskReward;
+    const name = levelName(setup);
     const scalperPlan: ScalperPlan = {
       kind: "SCALP", side: candidate.setup.contract.optionType,
       legs: [{ symbol: row.symbol, contract: row.contract, strike: row.strike, side: "BUY", price: plan.entryReference, valuation: valueOption(row, chain.spot) }],
       lots: plan.lots, quantity: plan.quantity, entry: plan.entryReference, stop: plan.stopLoss, target: plan.target,
-      riskPerLot: round2(plan.riskPerUnit * lot), rewardPerLot: round2((plan.target - plan.entryReference) * lot), riskReward: config.riskReward,
+      riskPerLot: round2(plan.riskPerUnit * lot), rewardPerLot: round2((plan.target - plan.entryReference) * lot), riskReward: rr,
       spot: { entry: chain.spot, stop: 0, target: 0 },
-      reason: `PDL-BF: ${row.symbol} broke its PDL ₹${candidate.setup.levels.previousDayLow} and a ${config.timeframeMinutes}m candle closed back above it (₹${candidate.setup.confirmation!.close}); SL = confirmation low ₹${plan.stopLoss}, target 1:${config.riskReward}`,
+      reason: `PDL-BF (${name}): ${row.symbol} broke its ${name} ₹${setup.reference.level} and a ${config.timeframeMinutes}m candle closed back above it (₹${setup.confirmation!.close}); SL = confirmation low ₹${plan.stopLoss}, target 1:${rr}`,
       trail: { rule: "PDL_BF", costPerUnit: round2(optionCharges(plan.entryReference, plan.entryReference, plan.quantity, exchange) / plan.quantity) },
-      risk: { maxEntry: plan.maxEntry, maxTarget: 0, minRiskReward: round2(config.riskReward - 0.01), stopGap: (row.tickSize || 0.05) * 2, feesAtStopPerLot: chargesPerLotAtStop, lotSize: lot },
+      risk: { maxEntry: plan.maxEntry, maxTarget: 0, minRiskReward: round2(rr - 0.01), stopGap: (row.tickSize || 0.05) * 2, feesAtStopPerLot: chargesPerLotAtStop, lotSize: lot },
     };
-    alert({ level: "INFO", type: "ORDER_SUBMITTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: candidate.setup.levels.previousDayLow, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry order submitted (paper): BUY ${plan.quantity} ${row.symbol} near ₹${plan.entryReference} · SL ₹${plan.stopLoss} · target ₹${plan.target}` });
+    alert({ level: "INFO", type: "ORDER_SUBMITTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry order submitted (paper, ${name} 1:${rr}): BUY ${plan.quantity} ${row.symbol} near ₹${plan.entryReference} · SL ₹${plan.stopLoss} · target ₹${plan.target}` });
     const result = await scalper.place(underlying, scalperPlan, chain.contracts, {
       setupId: candidate.setup.setupId,
       settings: { maxLossPerTrade: config.maxRiskPerTrade, maxDailyLoss: config.maxDailyLoss, maxTrades: 20, lots: config.maxLots, smartTrail: false, runPastTarget: false },
@@ -284,7 +308,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     if (!result.placed || !("position" in result) || !result.position) {
       const error = String((result as { error?: string }).error ?? "refused");
       reasons.push(`${row.symbol}: ${error}`);
-      alert({ level: "WARN", type: "ORDER_REJECTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: candidate.setup.levels.previousDayLow, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry rejected: ${error}. No position assumed.` });
+      alert({ level: "WARN", type: "ORDER_REJECTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry rejected: ${error}. No position assumed.` });
       noteValidation(underlying, candidate.setup, `Entry rejected: ${error}`);
       if ((result as { blockedByOpenTrade?: boolean }).blockedByOpenTrade) break;
       continue;
@@ -295,7 +319,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     const entry = journalEntryOnFill(candidate.setup, {
       tradeId: position.id, entryTime: Date.parse(position.openedAt) || now, entryPrice: position.entry, quantity: position.quantity, lots: Math.round(position.quantity / lot),
       stopLoss: position.stop ?? plan.stopLoss, target: position.target ?? plan.target, entryReference: plan.entryReference, mode: "PAPER",
-      notes: `Ranked ${rank + 1}/${ranked.length} by ${config.ranking}; entry gap ${plan.entryGapPct}%; spread ${round2(((row.ask - row.bid) / (row.premium || 1)) * 100)}%; volume ${row.volume}; OI ${row.openInterest}`,
+      notes: `${name} setup (1:${rr}); ranked ${rank + 1}/${ranked.length} by ${config.ranking}; entry gap ${plan.entryGapPct}%; spread ${round2(((row.ask - row.bid) / (row.premium || 1)) * 100)}%; volume ${row.volume}; OI ${row.openInterest}`,
     }, now);
     state.journalCache.set(entry.tradeId, entry);
     state.placed.set(candidate.setup.setupId, { symbol: row.symbol, tradeId: position.id, status: { state: "POSITION_OPEN" } });
@@ -303,8 +327,8 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     void store.saveSignal({ ...signalRecord(underlying, candidate.setup), state: "POSITION_OPEN", entryReferencePrice: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target }).catch(() => undefined);
     const signal = state.signals.get(candidate.setup.setupId);
     if (signal) state.signals.set(candidate.setup.setupId, { ...signal, entryReference: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target, state: "POSITION_OPEN", validation: "Placed" });
-    const summary = `PDL-BF ${underlying}: BUY ${row.symbol} × ${position.quantity} @ ₹${position.entry} (signal ₹${plan.entryReference}) · SL ₹${position.stop} · T ₹${position.target} · PDL ₹${candidate.setup.levels.previousDayLow}`;
-    alert({ level: "INFO", type: "ORDER_FILLED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: candidate.setup.levels.previousDayLow, price: position.entry, state: "POSITION_OPEN", text: `Entry filled (paper): ${summary}` });
+    const summary = `PDL-BF ${underlying}: BUY ${row.symbol} × ${position.quantity} @ ₹${position.entry} (signal ₹${plan.entryReference}) · SL ₹${position.stop} · T ₹${position.target} (1:${rr}) · ${name} ₹${setup.reference.level}`;
+    alert({ level: "INFO", type: "ORDER_FILLED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: position.entry, state: "POSITION_OPEN", text: `Entry filled (paper): ${summary}` });
     return { placed: true, waiting: false, summary, position };
   }
   return { placed: false, waiting: false, error: `PDL-BF entry skipped: ${reasons.join("; ")}`, reasons, summary: "" };
@@ -316,13 +340,13 @@ function noteValidation(underlying: string, setup: PdlBfSetup, text: string) {
   const signal = state.signals.get(setup.setupId);
   if (signal) state.signals.set(setup.setupId, { ...signal, validation: text });
   const c = setup.contract;
-  alert({ level: /passed/.test(text) ? "INFO" : "WARN", type: /passed/.test(text) ? "ENTRY_VALIDATION_PASSED" : "ENTRY_VALIDATION_FAILED", underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.levels.previousDayLow, state: setup.state, text: `${c.symbol}: ${text}` });
+  alert({ level: /passed/.test(text) ? "INFO" : "WARN", type: /passed/.test(text) ? "ENTRY_VALIDATION_PASSED" : "ENTRY_VALIDATION_FAILED", underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.reference.level, state: setup.state, text: `${c.symbol} (${levelName(setup)}): ${text}` });
 }
 
 function signalRecord(underlying: string, setup: PdlBfSetup): store.PdlBfSignalRecord {
   const c = setup.contract;
   return {
-    setupId: setup.setupId, tradingDate: setup.levels.tradingDate, underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, previousDayLow: setup.levels.previousDayLow, state: setup.state,
+    setupId: setup.setupId, tradingDate: setup.levels.tradingDate, underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, previousDayLow: setup.levels.previousDayLow, levelKind: setup.reference.kind, referenceLevel: setup.reference.level, state: setup.state,
     breakdownTime: setup.breakdownTime === null ? null : new Date(setup.breakdownTime).toISOString(), breakdownPrice: setup.breakdownPrice, lowestAfterBreakdown: setup.lowestAfterBreakdown,
     confirmationTime: setup.confirmation ? new Date(setup.confirmation.time).toISOString() : null,
     confirmation: setup.confirmation ? { open: setup.confirmation.open, high: setup.confirmation.high, low: setup.confirmation.low, close: setup.confirmation.close, volume: setup.confirmation.volume } : null,
@@ -334,11 +358,11 @@ function signalOf(underlying: string, setup: PdlBfSetup): ConfirmedSignal {
   const previous = state.signals.get(setup.setupId);
   const c = setup.contract;
   return {
-    setupId: setup.setupId, underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.levels.previousDayLow,
+    setupId: setup.setupId, underlying, symbol: c.symbol, optionType: c.optionType, strike: c.strike, expiry: c.expiry, pdl: setup.levels.previousDayLow, levelKind: setup.reference.kind, level: setup.reference.level,
     breakdownTime: setup.breakdownTime === null ? null : new Date(setup.breakdownTime).toISOString(), breakdownPrice: setup.breakdownPrice,
     lowestAfterBreakdown: setup.lowestAfterBreakdown === null ? null : round2(setup.lowestAfterBreakdown), breakdownDepthPct: setup.breakdownDepthPct,
     confirmation: setup.confirmation ? { time: new Date(setup.confirmation.time).toISOString(), open: setup.confirmation.open, high: setup.confirmation.high, low: setup.confirmation.low, close: setup.confirmation.close, volume: setup.confirmation.volume } : null,
-    entryReference: previous?.entryReference ?? null, stopLoss: previous?.stopLoss ?? setup.stopLoss, target: previous?.target ?? null, riskReward: state.config.riskReward,
+    entryReference: previous?.entryReference ?? null, stopLoss: previous?.stopLoss ?? setup.stopLoss, target: previous?.target ?? null, riskReward: setup.reference.riskReward,
     validation: state.validation.get(setup.setupId) ?? previous?.validation ?? (setup.state === "ENTRY_PENDING" ? "Validating" : setup.state === "EXPIRED" ? setup.invalidationReason ?? "Expired" : "Awaiting entry candle"),
     state: setup.state,
   };

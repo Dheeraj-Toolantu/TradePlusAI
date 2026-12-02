@@ -1,5 +1,5 @@
 import {
-  evaluateContract, istDateOf, istMinutesOf, normaliseCandles, previousDayLevels, rankScore, validateEntry,
+  evaluateAllLevels, istDateOf, istMinutesOf, normaliseCandles, previousDayLevels, rankScore, validateEntry,
   type PdlBfCandle, type PdlBfConfig, type PdlBfContractInfo, type PdlBfSetup, type TradeStatus,
 } from "./pdl-bf-engine";
 import { journalEntryOnFill, journalExitUpdate, performanceStats, type PdlBfJournalEntry, type PdlBfPerformance } from "./pdl-bf-journal";
@@ -77,7 +77,8 @@ export function backtestPdlBf(input: { contracts: BacktestContract[]; config: Pd
         if (!dayCandles.length || (item.contract.expiry && item.contract.expiry < day)) continue;
         const levels = previousDayLevels(item.candles.filter((candle) => istDateOf(candle.time) <= day), day, config, sessionPrev);
         if (!levels.ok) continue;
-        const setups = evaluateContract({ contract: item.contract, levels: levels.levels, candles: dayCandles, now: dayCandles.at(-1)!.time + intervalMs, config, trades: tradeMap.get(item.contract.symbol) ?? {} });
+        // PDL and previous-4H-low setups (the 4H morning level needs the previous session's candles).
+        const setups = evaluateAllLevels({ contract: item.contract, levels: levels.levels, candles: item.candles.filter((candle) => istDateOf(candle.time) <= day), now: dayCandles.at(-1)!.time + intervalMs, config, trades: tradeMap.get(item.contract.symbol) ?? {} });
         if (guard === 0) {
           breakdowns += setups.filter((setup) => setup.breakdownTime !== null).length;
           confirmedSetups += setups.filter((setup) => setup.confirmation !== null).length;
