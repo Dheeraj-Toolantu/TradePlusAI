@@ -705,6 +705,28 @@ export default function ExecutionPage() {
     const error = await setLiveMode(arm ? "LIVE" : "PAPER", armLots, armPin);
     if (!error) setArmPin("");
   }, [armLots, armPin, setLiveMode]);
+  // PDL-BF on the Scalper: its Automatic switch is the server's PDL-BF auto-execute for this index.
+  const pdlAutoOn = Boolean(autoTrader?.enabled && autoTrader.strategy === "PDL_BF" && autoTrader.indices.includes(symbol));
+  const selectPdlBf = useCallback(() => {
+    setPdlBfView(true);
+    setMessage("PDL-BF selected (here and on the Scalper): the server places confirmed previous-day-low (1:2) and previous-4H-low (1:1.5) breakdown failures on the Scalper while auto-execute is on for the index.");
+  }, []);
+  const togglePdlBfAuto = useCallback(async (enabled: boolean) => {
+    try {
+      const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "AUTO_TRADER", underlying: symbol, enabled, strategy: "PDL_BF" }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { setMessage(data.error ?? "Auto-execute update failed"); return; }
+      setAutoTrader(data.autoTrader as AutoTrader);
+      const text = enabled
+        ? `PDL-BF auto-execute ON for ${symbol}: the server places each confirmed breakdown failure on the Smart Scalper (paper), even with this page closed, one trade at a time.`
+        : `PDL-BF auto-execute OFF for ${symbol}. Open positions are still managed on the server.`;
+      setMessage(text);
+      log(`[Auto-execute] ${text}`, "info");
+    } catch { setMessage("Auto-execute update failed"); }
+  }, [log, symbol]);
+  const pdlStatus = !autoTrader || autoTrader.strategy !== "PDL_BF" ? "" : autoTrader.openTrade
+    ? `Trade open: BUY ${autoTrader.openTrade.label} on ${autoTrader.openTrade.underlying} · SL ₹${money(autoTrader.openTrade.stop)} · T ₹${money(autoTrader.openTrade.target)}: no new trade until it exits`
+    : pdlAutoOn ? (autoTrader.lastByIndex[symbol]?.text ?? "Watching: scans a few seconds after every 1-minute close") : "";
   const autoStatus = !autoTrader ? "" : autoTrader.openTrade
     ? `Trade open: BUY ${autoTrader.openTrade.label} on ${autoTrader.openTrade.underlying} · SL ₹${money(autoTrader.openTrade.stop)} · T ₹${money(autoTrader.openTrade.target)}${autoTrader.openTrade.stage ? ` (${autoTrader.openTrade.stage.toLowerCase()})` : ""} — no new trade until it exits at its target, SL or trailing SL`
     : autoOn ? (autoTrader.lastByIndex[symbol]?.text ?? "Watching: checks a few seconds after every 1-minute close") : "";
@@ -760,6 +782,7 @@ export default function ExecutionPage() {
   const switchIndex = useCallback((next: string) => { setSymbol(next); setContract(null); setResults([]); setQuery(""); }, []);
   // Choosing a strategy here (or on the Scalper) switches what is analysed and what Automatic trades.
   const selectStrategy = useCallback((next: SignalStrategy) => {
+    setPdlBfView(false);
     setStrategyId(next);
     setAnalysis(null);
     if (next === "NIFTY_SNIPER" && symbol !== "NIFTY") switchIndex("NIFTY");
@@ -877,7 +900,7 @@ export default function ExecutionPage() {
                 ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:2 · 4H LOW 1:1.5</span><h2>PDL-BF · Previous Day / 4H Low Breakdown Failure</h2></div>
                 : <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>}
               <div className="exec-strategy-controls">
-                <select aria-label="Strategy" value={pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") { setPdlBfView(true); setMessage("PDL-BF selected: the default auto-trading strategy. Turn an index on to let the server place confirmed setups (paper)."); } else { setPdlBfView(false); selectStrategy(next as SignalStrategy); } }} title="The strategy this card shows; VWAP-EMA and NIFTY Sniper are also what the Scalper trades">
+                <select aria-label="Strategy" value={pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") selectPdlBf(); else selectStrategy(next as SignalStrategy); }} title="The strategy this card shows and the Scalper trades">
                   <option value="PDL_BF">Strategy: PDL-BF (Previous Day / 4H Low Breakdown Failure)</option>
                   <option value="VWAP_EMA_SCALP">Strategy: VWAP-EMA Scalper</option>
                   <option value="NIFTY_SNIPER">Strategy: NIFTY Sniper AI</option>
@@ -993,7 +1016,8 @@ export default function ExecutionPage() {
           </article>
         </div>
 
-        <ScalperDesk symbol={symbol} onSymbolChange={switchIndex} chain={chain} expiry={chainExpiry} spot={quotes[symbol] ?? spot} onLog={log} onAutoChange={setAutoEnabled} refreshSignal={scalperRefresh} vwapScalp={vwapScalp} onPlaceVwapScalp={placeOnScalper} vwapAuto={autoTrader ? { enabled: autoOn, status: autoStatus, onChange: (enabled: boolean) => void toggleAutoTrader(enabled) } : null} pinnedElsewhere={pinnedElsewhere} signalStrategy={strategyId} onSignalStrategyChange={selectStrategy} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
+        <ScalperDesk symbol={symbol} onSymbolChange={switchIndex} chain={chain} expiry={chainExpiry} spot={quotes[symbol] ?? spot} onLog={log} onAutoChange={setAutoEnabled} refreshSignal={scalperRefresh} vwapScalp={vwapScalp} onPlaceVwapScalp={placeOnScalper} vwapAuto={autoTrader ? { enabled: autoOn, status: autoStatus, onChange: (enabled: boolean) => void toggleAutoTrader(enabled) } : null} pinnedElsewhere={pinnedElsewhere} signalStrategy={strategyId} onSignalStrategyChange={selectStrategy}
+          pdlBf={{ selected: pdlBfView, onSelect: selectPdlBf, onLeave: () => setPdlBfView(false), auto: autoTrader ? { enabled: pdlAutoOn, status: pdlStatus, onChange: (enabled: boolean) => void togglePdlBfAuto(enabled) } : null }} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
           liveMode={{ available: Boolean(live?.auto?.serverEnabled), reason: live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId, busy: arming, onChange: setLiveMode }} />
 
         <article className="mi-card exec-orders">
