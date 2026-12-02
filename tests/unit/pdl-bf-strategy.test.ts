@@ -507,6 +507,64 @@ describe("previous 4H low → live runner → Smart Scalper (paper)", () => {
   });
 });
 
+describe("activated auto-execute → the Smart Scalper engine places and manages the trade on its own", () => {
+  afterEach(async () => {
+    (await import("../../apps/web/lib/vwap-auto-trader")).resetVwapAutoTrader();
+    (await import("../../apps/web/lib/scalper-monitor")).stopScalperMonitor();
+    vi.useRealTimers();
+  });
+
+  it("with PDL-BF switched on, the scheduled 1-minute tick places the setup on the scalper and the scalper's exit monitor closes it, with no page and no manual call", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(ist(DAY, "09:29") + 30_000); // before the 09:30 entry candle
+    delete (globalThis as { __tradepulseScalper?: unknown }).__tradepulseScalper;
+    const auto = await import("../../apps/web/lib/vwap-auto-trader");
+    const route = await import("../../apps/web/app/api/algo-trading/route");
+    const runner = await import("../../apps/web/lib/pdl-bf/runner");
+    const monitor = await import("../../apps/web/lib/scalper-monitor");
+    const { getScalper } = await import("../../apps/web/lib/scalper-instance");
+    runner.resetPdlBfRunner();
+    auto.resetVwapAutoTrader();
+    let premium = 123;
+    runner.configurePdlBfRunner({ origin: "http://test", deps: {
+      chain: async () => ({ spot: 24800, expiry: contract.expiry, updatedAt: Date.now(), contracts: [{ ...live(premium), volume: 100_000, openInterest: 10_000, freezeQuantity: 1800 }] }),
+      candles: async () => [...previousSession(), ...today(FOUR_H_BREAK_AND_RECOVER)], now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
+    } });
+    await runner.setPdlBfConfig({ minVolume: 0, strikesAroundAtm: 0, optionTypes: ["CE"] });
+    // The server's own wiring: the auto-trader posts PLACE_ON_SCALPER to the route on its timer.
+    const place = async (input: Record<string, unknown>) => {
+      const response = await route.POST(new Request("http://test/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "PLACE_ON_SCALPER", origin: "AUTO_TRADER", ...input }) }));
+      return { status: response.status, body: await response.json() as Record<string, unknown> };
+    };
+    auto.ensureVwapAutoTrader("http://test", { place: place as never, openTrade: () => getScalper().currentEngineTrade(), now: () => Date.now(), load: async () => null, save: async () => undefined });
+    // The scalper's server-side exit monitor reads live premiums on its own timer.
+    monitor.ensureScalperMonitor("http://test", { optionQuote: async () => premium, spot: async () => 24800, bars: async () => [], now: () => Date.now() });
+    // Activate: Trade: Automatic on the Scalper with PDL-BF selected = this call (via /api/algo-trading AUTO_TRADER).
+    await auto.setVwapAutoTrader({ index: "NIFTY", enabled: true, strategy: "PDL_BF" });
+    expect(await getScalper().currentEngineTrade()).toBeNull();
+
+    // 09:30:06, the first tick after the 09:30 candle opens: placed on the scalper by the timer alone.
+    await vi.advanceTimersByTimeAsync(40_000);
+    const open = await getScalper().currentEngineTrade();
+    expect(open).toMatchObject({ stop: 116.5, underlying: "NIFTY" });
+    expect(open!.label).toContain(contract.symbol);
+    expect(auto.vwapAutoTraderStatus().lastByIndex.NIFTY).toMatchObject({ status: "PLACED" });
+    const snapshot = await getScalper().snapshot();
+    expect(snapshot.positions.find((position) => position.trail?.rule === "PDL_BF")).toBeTruthy();
+
+    // The next ticks see the open trade and place nothing else (one trade at a time).
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await getScalper().snapshot()).positions).toHaveLength(1);
+
+    // The premium falls through the stop: the scalper's monitor exits it within one 5 s pass.
+    premium = 116;
+    await vi.advanceTimersByTimeAsync(monitor.SCALPER_MONITOR_MS + 100);
+    expect(await getScalper().currentEngineTrade()).toBeNull();
+    expect((await getScalper().snapshot()).closed[0]).toMatchObject({ exitReason: "STOPLOSS_HIT" });
+    await vi.waitFor(async () => expect((await runner.pdlBfDashboard()).journal[0]).toMatchObject({ status: "CLOSED", outcome: "STOPLOSS_HIT", levelKind: "P4HL" }));
+  });
+});
+
 describe("auto-trader default strategy", () => {
   it("PDL-BF is the default and older saved configs are moved onto it once", async () => {
     const auto = await import("../../apps/web/lib/vwap-auto-trader");
