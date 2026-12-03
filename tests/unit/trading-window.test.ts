@@ -21,5 +21,9 @@ describe("index options trading window 09:15-15:30 IST", () => {
     expect(pdlBfConfig(migrateWindow({ entryStartMinutes: 560, entryEndMinutes: 885, riskReward: 2 }))).toMatchObject({ entryStartMinutes: 555, entryEndMinutes: 930, riskReward: 2 });
     // A window the user chose stays.
     expect(pdlBfConfig(migrateWindow({ entryStartMinutes: 600, entryEndMinutes: 840 }))).toMatchObject({ entryStartMinutes: 600, entryEndMinutes: 840 });
+    // The old 12-candle setup timeout becomes "valid all day"; another chosen timeout stays.
+    expect(pdlBfConfig().setupTimeoutCandles).toBe(0);
+    expect(pdlBfConfig(migrateWindow({ setupTimeoutCandles: 12 })).setupTimeoutCandles).toBe(0);
+    expect(pdlBfConfig(migrateWindow({ setupTimeoutCandles: 20 })).setupTimeoutCandles).toBe(20);
   });
 });

@@ -46,7 +46,7 @@ const FIELDS: Array<{ key: string; label: string; step?: number; hint: string }>
   { key: "minOpenInterest", label: "Min OI", step: 1000, hint: "0 = off." },
   { key: "maxSpreadPct", label: "Max spread %", step: 0.5, hint: "Bid-ask spread / premium." },
   { key: "maxEntryGapPct", label: "Max entry gap %", step: 0.5, hint: "Skip when the next candle's price is this far above the confirmation close." },
-  { key: "setupTimeoutCandles", label: "Setup timeout (candles)", step: 1, hint: "A breakdown must recover within this many 5-minute candles." },
+  { key: "setupTimeoutCandles", label: "Setup timeout (candles)", step: 1, hint: "0 = valid all day (default): a breakdown waits for its recovery close until the session ends. Otherwise it must recover within this many 5-minute candles." },
   { key: "maxBreakdownDepthPct", label: "Invalidate if deeper than %", step: 5, hint: "A collapse this far below PDL invalidates the setup." },
   { key: "minBreakdownDepthPct", label: "Min breakdown depth %", step: 0.5, hint: "0 = record only (spec 17 A)." },
 ];

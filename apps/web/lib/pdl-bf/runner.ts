@@ -109,11 +109,15 @@ async function ensureConfig() {
   try { const saved = await store.loadConfig(); if (saved) state.config = pdlBfConfig(migrateWindow(saved as Record<string, unknown>)); } catch { /* defaults */ }
 }
 
-/** Configs saved with the old default window (09:20-14:45) move to the full session; custom windows stay. */
+/**
+ * Configs saved with old defaults move to the new ones; values the user changed stay:
+ * the window 09:20-14:45 → the full session, the 12-candle setup timeout → valid all day.
+ */
 export function migrateWindow(saved: Record<string, unknown>): Record<string, unknown> {
   const out = { ...saved };
   if (out.entryStartMinutes === 9 * 60 + 20 || out.entryStartMinutes === "09:20") delete out.entryStartMinutes;
   if (out.entryEndMinutes === 14 * 60 + 45 || out.entryEndMinutes === "14:45") delete out.entryEndMinutes;
+  if (out.setupTimeoutCandles === 12) delete out.setupTimeoutCandles;
   return out;
 }
 

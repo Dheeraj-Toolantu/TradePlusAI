@@ -173,9 +173,17 @@ describe("section 13 acceptance criteria", () => {
     expect(current(evalAt(candles, "09:36", { trades: { [id]: { state: "TARGET_HIT", exitAt: ist(DAY, "09:34") } } })).state).toBe("TARGET_HIT");
   });
 
-  it("invalidates on timeout and on a very deep breakdown, logging the reason", () => {
+  it("by default a breakdown stays valid all day: a recovery hours later still confirms and enters", () => {
+    const below = Array.from({ length: 60 }, () => [99, 99.5, 97, 98] as [number, number, number, number]); // 5 hours under the PDL
+    const slow: Array<[number, number, number, number]> = [[110, 112, 103, 104], [103, 104, 97, 99], ...below];
+    expect(current(evalAt(today(slow), "14:40"))).toMatchObject({ state: "WAITING_FOR_RECOVERY", invalidationReason: null });
+    const recovered = today([...slow, [98, 106, 98, 105]]); // 14:25 candle closes back above the PDL
+    expect(current(evalAt(recovered, "14:32"))).toMatchObject({ state: "ENTRY_PENDING" });
+  });
+
+  it("invalidates on an optional timeout and on a very deep breakdown, logging the reason", () => {
     const slow: Array<[number, number, number, number]> = [[110, 112, 103, 104], [103, 104, 97, 99], ...Array.from({ length: 12 }, () => [99, 99.5, 97, 98] as [number, number, number, number])];
-    expect(current(evalAt(today(slow), "10:30")).invalidationReason).toMatch(/SETUP_TIMEOUT/);
+    expect(current(evalAt(today(slow), "10:30", { config: { ...config, setupTimeoutCandles: 12 } })).invalidationReason).toMatch(/SETUP_TIMEOUT/);
     const deep = current(evalAt(today([[110, 112, 103, 104], [103, 104, 50, 55]]), "09:25"));
     expect(deep).toMatchObject({ state: "INVALIDATED" });
     expect(deep.invalidationReason).toMatch(/BREAKDOWN_TOO_DEEP/);

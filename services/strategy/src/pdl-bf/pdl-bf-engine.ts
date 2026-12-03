@@ -108,7 +108,8 @@ export const DEFAULT_PDL_BF_CONFIG: PdlBfConfig = {
   maxEntryGapPct: 5,
   minBreakdownDepthPct: 0,
   maxBreakdownDepthPct: 45,
-  setupTimeoutCandles: 12,
+  // 0 = no timeout: a breakdown stays valid for the whole trading day, waiting for its recovery close.
+  setupTimeoutCandles: 0,
   // The whole session (the first possible entry is 09:20: the 09:15 candle must complete first).
   entryStartMinutes: 9 * 60 + 15,
   entryEndMinutes: 15 * 60 + 30,
@@ -165,7 +166,7 @@ export function pdlBfConfig(input: Partial<Record<keyof PdlBfConfig, unknown>> =
     maxEntryGapPct: clampNum(raw.maxEntryGapPct, 0, 100, d.maxEntryGapPct),
     minBreakdownDepthPct: clampNum(raw.minBreakdownDepthPct, 0, 100, d.minBreakdownDepthPct),
     maxBreakdownDepthPct: clampNum(raw.maxBreakdownDepthPct, 0.1, 100, d.maxBreakdownDepthPct),
-    setupTimeoutCandles: Math.floor(clampNum(raw.setupTimeoutCandles, 1, 100, d.setupTimeoutCandles)),
+    setupTimeoutCandles: Math.floor(clampNum(raw.setupTimeoutCandles, 0, 100, d.setupTimeoutCandles)),
     entryStartMinutes: Math.min(entryStartMinutes, entryEndMinutes),
     entryEndMinutes: Math.max(entryStartMinutes, entryEndMinutes),
     minPreviousSessionCandles: Math.floor(clampNum(raw.minPreviousSessionCandles, 1, 400, d.minPreviousSessionCandles)),
@@ -464,7 +465,7 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
         note(setup, end, "INVALIDATED", setup.invalidationReason);
       } else if (candle.close > pdl) {
         confirm(setup, candle, completed.slice(0, index), elapsed, end, intervalMs, config);
-      } else if (elapsed >= config.setupTimeoutCandles) {
+      } else if (config.setupTimeoutCandles > 0 && elapsed >= config.setupTimeoutCandles) {
         setup.invalidationReason = `SETUP_TIMEOUT: no close above ${name} within ${config.setupTimeoutCandles} candles of the breakdown`;
         note(setup, end, "INVALIDATED", setup.invalidationReason);
       }
