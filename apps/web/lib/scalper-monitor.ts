@@ -9,7 +9,7 @@ import { contractBySymbol, derivativesFor, nearestFuture } from "./underlying-ca
  * Server-side exit monitor for the paper Smart Scalper.
  *
  * Exits (SL, target, the VWAP-EMA staged trail, the 9 EMA momentum exit, the time stop, max loss
- * and the 15:15 square-off) used to run only from the scalper desk's 10-second scan in the browser,
+ * and the 15:30 square-off) used to run only from the scalper desk's 10-second scan in the browser,
  * so a closed or sleeping tab left positions unmanaged. This monitor runs in the Node server
  * process every few seconds, fetches the live option quotes, the index spot and its 1-minute
  * candles itself, and calls SmartScalper.manage(). It starts at server boot (instrumentation.ts),

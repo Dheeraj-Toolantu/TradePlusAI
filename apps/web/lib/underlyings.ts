@@ -16,7 +16,9 @@ export type UnderlyingKind = "INDEX" | "COMMODITY";
 export type Session = { open: number; entryStart: number; entryEnd: number; squareOff: number };
 export type UnderlyingDef = { id: string; name: string; kind: UnderlyingKind; exchange: "NSE" | "BSE" | "MCX"; session: Session };
 
-const INDEX_SESSION: Session = { open: 9 * 60 + 15, entryStart: 9 * 60 + 15, entryEnd: 15 * 60 + 15, squareOff: 15 * 60 + 15 };
+// Index options trade the whole NSE / BSE session: entries 09:15-15:30, engine positions closed at the
+// 15:30 close. (Real-money orders keep their own, earlier square-off: LIVE_SQUARE_OFF, lib/live/config.ts.)
+const INDEX_SESSION: Session = { open: 9 * 60 + 15, entryStart: 9 * 60 + 15, entryEnd: 15 * 60 + 30, squareOff: 15 * 60 + 30 };
 const MCX_SESSION: Session = { open: 9 * 60, entryStart: 9 * 60 + 20, entryEnd: 22 * 60 + 45, squareOff: 23 * 60 };
 
 export const UNDERLYINGS: Record<string, UnderlyingDef> = {

@@ -46,7 +46,7 @@ const FIELDS: Array<{ key: string; label: string; step?: number; hint: string }>
   { key: "minOpenInterest", label: "Min OI", step: 1000, hint: "0 = off." },
   { key: "maxSpreadPct", label: "Max spread %", step: 0.5, hint: "Bid-ask spread / premium." },
   { key: "maxEntryGapPct", label: "Max entry gap %", step: 0.5, hint: "Skip when the next candle's price is this far above the confirmation close." },
-  { key: "setupTimeoutCandles", label: "Setup timeout (candles)", step: 1, hint: "A breakdown must recover within this many 5-minute candles." },
+  { key: "setupTimeoutCandles", label: "Setup timeout (candles)", step: 1, hint: "0 = valid all day (default): a breakdown waits for its recovery close until the session ends. Otherwise it must recover within this many 5-minute candles." },
   { key: "maxBreakdownDepthPct", label: "Invalidate if deeper than %", step: 5, hint: "A collapse this far below PDL invalidates the setup." },
   { key: "minBreakdownDepthPct", label: "Min breakdown depth %", step: 0.5, hint: "0 = record only (spec 17 A)." },
 ];
@@ -112,7 +112,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
         <div>
           {embedded ? null : <><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:{String(data?.config?.riskReward ?? 2)} · 4H 1:{String(data?.config?.fourHourRiskReward ?? 1.5)}</span>
           <h2>PDL-BF · Previous Day Low Breakdown Failure</h2></>}
-          <p className="mi-note">Each option contract&apos;s own lows: the previous-day low (PDL, target 1:{String(data?.config?.riskReward ?? 2)}){data?.config?.fourHourEnabled === false ? "" : <> and the previous 4-hour candle&apos;s low (4H candles 09:15-13:15 and 13:15-15:30, target 1:{String(data?.config?.fourHourRiskReward ?? 1.5)})</>}. Breach below the level → wait (no entry) → a completed 5m candle closes strictly above it → BUY on the next candle via the Smart Scalper · SL = confirmation candle low · target = entry + R:R × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:15.</p>
+          <p className="mi-note">Each option contract&apos;s own lows: the previous-day low (PDL, target 1:{String(data?.config?.riskReward ?? 2)}){data?.config?.fourHourEnabled === false ? "" : <> and the previous 4-hour candle&apos;s low (4H candles 09:15-13:15 and 13:15-15:30, target 1:{String(data?.config?.fourHourRiskReward ?? 1.5)})</>}. Breach below the level → wait (no entry) → a completed 5m candle closes strictly above it → BUY on the next candle via the Smart Scalper · SL = confirmation candle low · target = entry + R:R × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:30.</p>
         </div>
         <div className="pdl-bf-auto">
           {INDICES.map((underlying) => (
@@ -176,7 +176,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
       {tab === "Positions" ? (
         <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Contract</th><th>Entry</th><th>LTP</th><th>SL</th><th>Target</th><th>Qty</th><th>Unrealised P&amp;L</th><th>Opened</th><th>Status</th></tr></thead>
           <tbody>{(data?.positions ?? []).map((position) => <tr key={position.id}><td>{position.label}</td><td>{n(position.entry)}</td><td>{n(position.value)}</td><td className="loss">{n(position.stop)}</td><td className="gain">{n(position.target)}</td><td>{position.quantity}</td><td className={tone(position.pnl)}>₹{n(position.pnl)}</td><td>{ist(position.openedAt)}</td><td>{position.state.replaceAll("_", " ")}</td></tr>)}</tbody></table>
-          {!data?.positions.length ? <p className="mi-note">No open PDL-BF position. Paper fills are complete and immediate; exits are managed on the server (SL / target / 15:15 square-off), also with this page closed.</p> : null}</div>
+          {!data?.positions.length ? <p className="mi-note">No open PDL-BF position. Paper fills are complete and immediate; exits are managed on the server (SL / target / 15:30 square-off), also with this page closed.</p> : null}</div>
       ) : null}
 
       {tab === "Performance" && perf ? (

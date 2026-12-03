@@ -733,7 +733,7 @@ export default function ExecutionPage() {
 
   // ---- place on the Smart Scalper (paper) --------------------------------------------------
   // The server re-runs the scalper and every V5 gate before it places anything; the scalper book's
-  // own limits (trade cap, max loss, daily loss, loss streak, one position, 15:15) still apply.
+  // own limits (trade cap, max loss, daily loss, loss streak, one position, 15:30) still apply.
   const placeOnScalper = useCallback(async (reason: "AUTO" | "MANUAL"): Promise<{ placed: boolean; error?: string }> => {
     const setup = analysis?.setup;
     if (!setup?.setup_id || analysis?.pipeline?.decision !== "CONFIRMED") return { placed: false, error: `No confirmed ${strategy.name} setup` };

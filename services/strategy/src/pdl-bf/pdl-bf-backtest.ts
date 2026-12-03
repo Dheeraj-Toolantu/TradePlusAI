@@ -13,7 +13,7 @@ import { journalEntryOnFill, journalExitUpdate, performanceStats, type PdlBfJour
  *  4. SL = confirmation low; target from the simulated fill; quantity from the ₹ risk budget.
  *  5. Same-candle SL and target: OHLC cannot say which came first, so the STOP is assumed first
  *     (conservative, documented). A candle opening through the stop exits at that open (gap).
- *  6. One position at a time, the daily trade cap and loss limit, 15:15 IST square-off.
+ *  6. One position at a time, the daily trade cap and loss limit, 15:30 IST square-off.
  *  7. Brokerage, STT, exchange charges, SEBI, stamp duty and GST; slippage on entry and exit.
  */
 export type BacktestContract = { contract: PdlBfContractInfo; candles: PdlBfCandle[] };
@@ -29,7 +29,7 @@ export type PdlBfBacktestResult = {
 };
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
-const SQUARE_OFF_MINUTES = 15 * 60 + 15;
+const SQUARE_OFF_MINUTES = 15 * 60 + 30;
 
 type Signal = { setup: PdlBfSetup; entryCandle: PdlBfCandle; candles: PdlBfCandle[]; item: BacktestContract };
 
@@ -40,7 +40,7 @@ function simulateExit(candles: PdlBfCandle[], from: number, entry: number, stop:
     const minutes = istMinutesOf(candle.time);
     if (minutes >= SQUARE_OFF_MINUTES) {
       const previous = candles[index - 1] ?? candle;
-      return { price: previous.close * (1 - slip), time: candle.time, reason: "SQUARE_OFF_15_15", high, low };
+      return { price: previous.close * (1 - slip), time: candle.time, reason: "SQUARE_OFF_15_30", high, low };
     }
     if (index > from && candle.open <= stop) return { price: candle.open * (1 - slip), time: candle.time, reason: "STOPLOSS_HIT_GAP", high: Math.max(high, candle.open), low: Math.min(low, candle.open) };
     high = Math.max(high, candle.high); low = Math.min(low, candle.low);
@@ -125,7 +125,7 @@ export function backtestPdlBf(input: { contracts: BacktestContract[]; config: Pd
       "When one candle touches both the stop and the target, the stop is assumed to fill first (conservative).",
       "A candle opening at or below the stop exits at that open (gap through the stop).",
       `Slippage ${config.slippagePct}% per side; NSE/BSE intraday option charges (₹40 brokerage, 0.1% STT on sell, exchange, SEBI, stamp, GST).`,
-      "Positions still open at 15:15 IST are squared off at the last completed candle's close.",
+      "Positions still open at 15:30 IST are squared off at the last completed candle's close.",
       "Liquidity filters (volume, OI, spread) are not applied in the backtest: historical candles carry no quotes.",
     ],
   };

@@ -549,7 +549,7 @@ type ScalpSetup = {
 /**
  * Auto-place: the server re-runs the scalper and every V5 gate; only a CONFIRMED setup is placed,
  * into the paper Smart Scalper book, whose own limits (trade cap, max loss, daily loss, loss streak,
- * one position at a time, 15:15 square-off, kill switch, safe mode) still apply. Never a live order.
+ * one position at a time, 15:30 square-off, kill switch, safe mode) still apply. Never a live order.
  */
 async function placeOnScalper(body: RecordValue, origin: string) {
   const underlying = String(body.underlying ?? body.symbol ?? "").toUpperCase();

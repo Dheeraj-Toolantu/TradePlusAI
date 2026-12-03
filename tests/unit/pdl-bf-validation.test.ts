@@ -70,7 +70,7 @@ type Expected = { state: string; breakdownTime: number | null; confirmationTime:
  * The written rules, applied to one level L with its window [from, until):
  *   breakdown  = a completed candle (starting inside the window) trades below L; no entry then;
  *   invalid    = the premium falls more than maxBreakdownDepthPct below L, or no close above L within
- *                setupTimeoutCandles candles of the breakdown candle;
+ *                setupTimeoutCandles candles of the breakdown candle (0, the default: no timeout, valid all day);
  *   confirm    = a completed candle closes strictly above L (the breakdown candle itself may, intrabar);
  *   stop       = the confirmation candle's low, rounded down to the tick;
  *   entry      = only during the next candle; if that candle completes without a trade the setup expires.
@@ -93,7 +93,7 @@ function oracle(today: PdlBfCandle[], L: number, from: number, until: number, no
       lowest = Math.min(lowest, candle.low);
       if (depthPct() > config.maxBreakdownDepthPct) { state = "INVALIDATED"; reason = "BREAKDOWN_TOO_DEEP"; break; }
       if (candle.close > L) { state = "CONFIRMED"; confirmation = candle; continue; }
-      if (Math.round((candle.time - breakdownTime!) / MIN5) >= config.setupTimeoutCandles) { state = "INVALIDATED"; reason = "SETUP_TIMEOUT"; break; }
+      if (config.setupTimeoutCandles > 0 && Math.round((candle.time - breakdownTime!) / MIN5) >= config.setupTimeoutCandles) { state = "INVALIDATED"; reason = "SETUP_TIMEOUT"; break; }
       continue;
     }
     if (state === "CONFIRMED") { state = "EXPIRED"; reason = "ENTRY_WINDOW_MISSED"; break; } // the entry candle completed untraded
