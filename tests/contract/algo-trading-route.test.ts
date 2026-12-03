@@ -112,8 +112,9 @@ describe("algo trading execution boundary", () => {
   it("switches server-side auto-execution on and off per index", async () => {
     const { resetVwapAutoTrader } = await import("../../apps/web/lib/vwap-auto-trader");
     resetVwapAutoTrader();
+    // PDL-BF (the default strategy) is one switch for its three indices.
     const on = await (await POST(requestFor({ action: "AUTO_TRADER", underlying: "NIFTY", enabled: true, riskReward: "1:1" }))).json();
-    expect(on.autoTrader).toMatchObject({ enabled: true, indices: ["NIFTY"], riskReward: "1:1" });
+    expect(on.autoTrader).toMatchObject({ enabled: true, strategy: "PDL_BF", indices: ["NIFTY", "BANKNIFTY", "SENSEX"], riskReward: "1:1" });
     const off = await (await POST(requestFor({ action: "AUTO_TRADER", underlying: "NIFTY", enabled: false }))).json();
     expect(off.autoTrader).toMatchObject({ enabled: false, indices: [] });
     expect((await POST(requestFor({ action: "AUTO_TRADER", underlying: "RELIANCE", enabled: true }))).status).toBe(400);

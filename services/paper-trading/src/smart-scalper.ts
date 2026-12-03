@@ -119,6 +119,12 @@ export type ScalperPlan = {
     premiumMultiples?: { stop: number; target: number; partial?: number };
     /** The trader chose the lots (NIFTY Sniper): place exactly this many, not sized down to the ₹ max loss. */
     fixedLots?: number;
+    /**
+     * PDL-BF 1-minute trade: scale out in premium POINTS from the actual fill. `t1Lots` are sold at
+     * fill + t1Points (then the stop goes to a cost-covered breakeven), `t2Lots` at fill + t2Points, and the
+     * rest trails `trailPoints` under the best premium, never below breakeven. The target shown is T2.
+     */
+    ladder?: { t1Points: number; t2Points: number; trailPoints: number; t1Lots: number; t2Lots: number };
   };
 };
 /** Systematic trailing rules: the VWAP-EMA scalper's R-based trail, NIFTY Sniper AI's premium-multiple trail. */
@@ -166,12 +172,15 @@ export type ScalperPosition = {
   partial?: { price: number; quantity: number; done: boolean; multiple?: number };
   /** This trade's hard max-loss exit (₹); defaults to the desk's max loss per trade. */
   maxLoss?: number;
+  /** Scale-out ladder (PDL-BF 1-minute trade): T1 slice, T2 slice (or breakeven), the last lot trailed above breakeven. */
+  ladder?: Ladder;
   status: "OPEN" | "EXITED";
   exitAt?: string;
   exitReason?: string;
   exitValue?: number;
   realizedPnl?: number;
 };
+export type Ladder = { t1: { price: number; quantity: number; done: boolean }; t2: { price: number; quantity: number; done: boolean }; breakeven: number; trailGap: number };
 /** Position-management state (NIFTY Sniper V2 spec 14.4), derived from the stop's stage and the partial booking. */
 export type PositionState = "OPEN_INITIAL" | "BREAKEVEN_PROTECTED" | "PARTIAL_BOOKED" | "PROFIT_LOCKED" | "TRAILING" | "CLOSED";
 export type PositionView = ScalperPosition & { quantity: number; value: number; pnl: number; label: string; state: PositionState };
@@ -642,7 +651,8 @@ export class SmartScalper {
         ...(single?.moneyTrail && moneyTrailError(single.moneyTrail) === null ? { money: single.moneyTrail } : {}),
       };
       const partial = Number(single?.partialPrice) > 0 ? { price: Number(single!.partialPrice), quantity: Number(single!.partialQuantity ?? 0), done: Boolean(single!.partialDone), multiple: Number(single!.partialMultiple) || undefined } : undefined;
-      this.positions.push({ ...(partial ? { partial } : {}), ...(Number(single?.maxLoss) > 0 ? { maxLoss: Number(single!.maxLoss) } : {}), controls, id, kind, side: legs[0].contract === "CALL" ? "CE" : "PE", underlying: orders[0].underlying ?? "", legs, openedAt: orders[0].createdAt, entry, stop, target: single?.target ?? null, initialRisk, highWater: Math.max(entry, Number(single?.highWaterMark ?? entry)), lowWater: Math.min(entry, Number(single?.lowWaterMark ?? entry)), trailing: Boolean(trail && trail.stage !== "INITIAL") || controls.stage !== "INITIAL", spot: null, reason: orders[0].source ?? "restored", status: "OPEN", ...(trail ? { trail } : {}), ...(single?.entrySignal ? { signal: single.entrySignal } : {}) });
+      const ladder = single?.ladder && Number(single.ladder.t1?.price) > 0 ? structuredClone(single.ladder) as Ladder : undefined;
+      this.positions.push({ ...(ladder ? { ladder } : {}), ...(partial ? { partial } : {}), ...(Number(single?.maxLoss) > 0 ? { maxLoss: Number(single!.maxLoss) } : {}), controls, id, kind, side: legs[0].contract === "CALL" ? "CE" : "PE", underlying: orders[0].underlying ?? "", legs, openedAt: orders[0].createdAt, entry, stop, target: single?.target ?? null, initialRisk, highWater: Math.max(entry, Number(single?.highWaterMark ?? entry)), lowWater: Math.min(entry, Number(single?.lowWaterMark ?? entry)), trailing: Boolean(trail && trail.stage !== "INITIAL") || controls.stage !== "INITIAL", spot: null, reason: orders[0].source ?? "restored", status: "OPEN", ...(trail ? { trail } : {}), ...(single?.entrySignal ? { signal: single.entrySignal } : {}) });
     }
   }
 
@@ -731,12 +741,22 @@ export class SmartScalper {
   }
 
   /** Why new engine entries are not allowed right now (undefined = allowed). */
-  private entryBlock(symbol: string, settings: ScalperSettings, external?: string) {
+  /**
+   * `concurrent` (PDL-BF): several of the strategy's own positions may be open together (its two trades
+   * on one strike, one strike per index), and its own daily locks replace the book's loss cool-down and
+   * streak; the daily loss limit and trade cap still apply.
+   */
+  private entryBlock(symbol: string, settings: ScalperSettings, external?: string, concurrent = false) {
     if (external) return external;
-    const daily = this.dailyBlock(settings);
-    if (daily) return daily;
+    if (concurrent) {
+      if (this.realizedToday <= -settings.maxDailyLoss) return `daily loss limit hit (₹${Math.round(-this.realizedToday)} of ₹${settings.maxDailyLoss})`;
+      if (this.tradesToday >= settings.maxTrades) return `trade cap reached (${this.tradesToday}/${settings.maxTrades})`;
+    } else {
+      const daily = this.dailyBlock(settings);
+      if (daily) return daily;
+    }
     if (istMinutes(this.clock()) >= squareOffOf(symbol)) return `after the ${hhmm(squareOffOf(symbol))} IST square-off`;
-    if (this.positions.some((position) => position.status === "OPEN" && position.kind !== "MANUAL" && position.underlying === symbol)) return "an engine position is already open (one at a time)";
+    if (!concurrent && this.positions.some((position) => position.status === "OPEN" && position.kind !== "MANUAL" && position.underlying === symbol)) return "an engine position is already open (one at a time)";
     return undefined;
   }
 
@@ -781,9 +801,12 @@ export class SmartScalper {
       if (weekday === 0 || weekday === 6 || istMinutes(now) < openOf(underlying) || istMinutes(now) >= squareOffOf(underlying)) return { ...this.state(underlying), placed: false, error: `Scalper entries for ${underlying} are open ${hhmm(openOf(underlying))}-${hhmm(squareOffOf(underlying))} IST on trading days.` };
       // One VWAP-EMA trade at a time on ANY index: the next entry waits until the open trade exits
       // (target, SL or trailing SL; or a time / momentum / 15:30 / manual exit).
-      const open = this.openEngineTrade();
+      // PDL-BF runs its own positions side by side (its runner decides strikes and indices); any other
+      // engine trade still blocks it, and an open PDL-BF trade still blocks the other strategies.
+      const concurrent = plan.trail?.rule === "PDL_BF";
+      const open = this.openEngineTrade(concurrent ? (position) => position.trail?.rule !== "PDL_BF" : undefined);
       if (open) return { ...this.state(underlying), placed: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${open.label} on ${open.underlying}, SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL.` };
-      const block = this.entryBlock(underlying, settings, input.entryBlockedReason);
+      const block = this.entryBlock(underlying, settings, input.entryBlockedReason, concurrent);
       if (block) return { ...this.state(underlying), placed: false, error: `Entry blocked: ${block}` };
       if (plan.trail && input.ruleLimits) {
         // A strategy's own daily locks (NIFTY Sniper: 3 entries, 2 consecutive losses), on top of the book's.
@@ -814,7 +837,7 @@ export class SmartScalper {
         if (!(riskUnit > 0)) return { ...this.state(underlying), placed: false, error: `At the ₹${actual} fill the stop ₹${stopPrice} is not below the entry.` };
         // R and the target from the ACTUAL fill (k = the chosen ratio), capped at the OI wall.
         const k = plan.riskReward > 0 ? plan.riskReward : 2;
-        const wanted = multiples ? round2(Math.ceil(actual * multiples.target / tick - 1e-9) * tick) : round2(Math.ceil((actual + k * riskUnit) / tick - 1e-9) * tick);
+        const wanted = r.ladder ? round2(Math.ceil((actual + r.ladder.t2Points) / tick - 1e-9) * tick) : multiples ? round2(Math.ceil(actual * multiples.target / tick - 1e-9) * tick) : round2(Math.ceil((actual + k * riskUnit) / tick - 1e-9) * tick);
         const target = r.maxTarget > 0 ? Math.min(wanted, round2(Math.floor(r.maxTarget / tick + 1e-9) * tick)) : wanted;
         const rewardUnit = round2(target - actual);
         if (!(rewardUnit > 0)) return { ...this.state(underlying), placed: false, error: `At the ₹${actual} fill there is no room to a target below the OI wall (₹${r.maxTarget}).` };
@@ -842,7 +865,21 @@ export class SmartScalper {
       // Chosen lots: the hard max-loss exit scales with this trade's own stressed risk (+25% for gaps),
       // so a multi-lot trade is closed by its stop, not by the single-lot ₹ budget.
       if (maxLoss) position.maxLoss = maxLoss;
-      if (fill || partial || maxLoss) { if (fill) position.fill = fill; this.persist(position); }
+      if (plan.risk?.ladder && position.legs.length === 1) {
+        // Ladder prices from the ACTUAL fill: T1 / T2 in premium points, breakeven covers the round-trip charges.
+        const l = plan.risk.ladder;
+        const lot = plan.risk.lotSize || Math.max(1, Math.round(sized.quantity / Math.max(sized.lots, 1)));
+        const tick = prices.get(norm(position.legs[0].symbol))?.tickSize || 0.05;
+        const up = (value: number) => round2(Math.ceil(value / tick - 1e-9) * tick);
+        position.ladder = {
+          t1: { price: up(position.entry + l.t1Points), quantity: Math.max(0, Math.min(l.t1Lots, sized.lots - 1)) * lot, done: false },
+          t2: { price: up(position.entry + l.t2Points), quantity: Math.max(0, Math.min(l.t2Lots, sized.lots - 1 - l.t1Lots)) * lot, done: false },
+          breakeven: up(position.entry + (position.trail?.costPerUnit ?? 0)),
+          trailGap: l.trailPoints,
+        };
+        position.target = position.ladder.t2.price;
+      }
+      if (fill || partial || maxLoss || position.ladder) { if (fill) position.fill = fill; this.persist(position); }
       return { ...this.state(underlying), placed: true, position: this.view(position), summary: `${position.kind} placed on the scalper: BUY ${position.legs[0].symbol} × ${position.legs[0].quantity} @ ${position.entry}${fill ? ` (planned ${fill.planned}, ${fill.deviation >= 0 ? "+" : ""}${fill.deviation})` : ""} · SL ${position.stop} · T ${position.target}${fill ? ` · ${fill.riskReward}R at the fill · max loss ₹${fill.stressedLoss} stressed` : ""}` };
     });
   }
@@ -880,14 +917,14 @@ export class SmartScalper {
   }
 
   /** The open engine trade (SCALP / HEDGE, any index), or null: the one-at-a-time rule for VWAP-EMA entries. */
-  openEngineTrade(): PositionView | null {
-    const open = this.positions.find((position) => position.status === "OPEN" && position.kind !== "MANUAL");
+  openEngineTrade(filter: (position: ScalperPosition) => boolean = () => true): PositionView | null {
+    const open = this.positions.find((position) => position.status === "OPEN" && position.kind !== "MANUAL" && filter(position));
     return open ? this.view(open) : null;
   }
 
   /** Same, after loading persisted positions (a fresh server process). */
-  currentEngineTrade() {
-    return this.serial(async () => { await this.hydrate(); return this.openEngineTrade(); });
+  currentEngineTrade(filter?: (position: ScalperPosition) => boolean) {
+    return this.serial(async () => { await this.hydrate(); return this.openEngineTrade(filter); });
   }
 
   /** Open positions grouped by underlying, with their leg symbols (for the exit monitor). */
@@ -1003,7 +1040,9 @@ export class SmartScalper {
         const pdlBf = fixedLevels(position) && position.controls?.mode === "RULE";
         // Index levels only with a valid spot: a missing quote (0) must never read as a broken level.
         const spotKnown = Number.isFinite(spotPrice) && spotPrice > 0;
-        if (pdlBf) {
+        if (pdlBf && position.ladder) {
+          reason = this.manageLadder(position, position.ladder, value);
+        } else if (pdlBf) {
           if (position.stop !== null && value <= position.stop) reason = "STOPLOSS_HIT";
           else if (position.target !== null && value >= position.target) reason = "TARGET_HIT";
         } else if (!manual && spotKnown && position.spot && (bull ? spotPrice <= position.spot.stop : spotPrice >= position.spot.stop)) reason = "SPOT_LEVEL_BROKEN";
@@ -1016,6 +1055,38 @@ export class SmartScalper {
       }
       if (reason) this.close(position, reason);
     }
+  }
+
+  /**
+   * The PDL-BF 1-minute trade's scale-out (premium points from the fill):
+   *   T1 → sell the T1 lot, stop to a cost-covered breakeven;
+   *   T2 → sell the T2 lot (else the breakeven stop takes it);
+   *   then the last lot trails `trailGap` under the best premium, never below breakeven.
+   * Several steps can fill on one tick (a fast move). Returns the reason to close the rest, if any.
+   */
+  private manageLadder(position: ScalperPosition, ladder: Ladder, value: number): string | null {
+    const trail = position.trail;
+    const before = `${position.stop}|${ladder.t1.done}|${ladder.t2.done}`;
+    if (!ladder.t1.done && value >= ladder.t1.price) {
+      ladder.t1.done = true;
+      if (ladder.t1.quantity > 0 && ladder.t1.quantity < this.quantity(position)) this.close(position, "SCALE_OUT_T1", ladder.t1.quantity);
+      position.stop = Math.max(position.stop ?? 0, ladder.breakeven);
+      position.trailing = true;
+      if (trail) trail.stage = "BREAKEVEN";
+    }
+    if (ladder.t1.done && !ladder.t2.done && value >= ladder.t2.price) {
+      ladder.t2.done = true;
+      if (ladder.t2.quantity > 0 && ladder.t2.quantity < this.quantity(position)) this.close(position, "SCALE_OUT_T2", ladder.t2.quantity);
+      position.target = null; // the last lot runs on its trail
+      if (trail) trail.stage = "TRAILING";
+    }
+    if (ladder.t2.done) {
+      const trailed = round2(Math.floor((position.highWater - ladder.trailGap) / 0.05 + 1e-6) * 0.05);
+      position.stop = round2(Math.max(position.stop ?? 0, ladder.breakeven, trailed));
+    }
+    if (before !== `${position.stop}|${ladder.t1.done}|${ladder.t2.done}`) this.persist(position);
+    if (position.stop !== null && value <= position.stop) return !ladder.t1.done ? "STOPLOSS_HIT" : !ladder.t2.done ? "BREAKEVEN_STOP" : "TRAILING_STOP";
+    return null;
   }
 
   /** The stage the stop is in: the strategy rule's or the smart / fixed trail's, whichever is further. */
@@ -1194,7 +1265,9 @@ export class SmartScalper {
     const timestamp = this.clock().toISOString();
     if (qty < total) {
       // Partial close: book the slice as its own exited record and keep the rest open.
-      const slice: ScalperPosition = { ...position, id: `${position.id}-p${Date.now().toString(36)}`, legs: position.legs.map((leg) => ({ ...leg, quantity: qty, orderId: `${leg.orderId}-p${Date.now().toString(36)}` })), status: "EXITED", exitAt: timestamp, exitReason: reason, exitValue, realizedPnl: pnl };
+      // Unique per slice: two slices can be booked in the same millisecond (a gap through T1 and T2).
+      const tag = `${Date.now().toString(36)}${(++this.sequence).toString(36)}`;
+      const slice: ScalperPosition = { ...position, id: `${position.id}-p${tag}`, legs: position.legs.map((leg) => ({ ...leg, quantity: qty, orderId: `${leg.orderId}-p${tag}` })), status: "EXITED", exitAt: timestamp, exitReason: reason, exitValue, realizedPnl: pnl };
       for (const leg of position.legs) leg.quantity = total - qty;
       this.positions.push(slice);
       this.persist(slice, exitLegs.map(({ exit }) => exit));
@@ -1229,6 +1302,7 @@ export class SmartScalper {
         ...(position.trail ? { trailRule: position.trail.rule, trailStage: position.trail.stage, trailCostPerUnit: position.trail.costPerUnit, initialStopLoss: round2(position.entry - position.trail.risk), highWaterMark: position.highWater } : {}),
         ...(position.lowWater !== undefined ? { lowWaterMark: position.lowWater } : {}),
         ...(position.maxLoss ? { maxLoss: position.maxLoss } : {}),
+        ...(position.ladder && position.status === "OPEN" ? { ladder: position.ladder } : {}),
         ...(position.partial ? { partialPrice: position.partial.price, partialQuantity: position.partial.quantity, partialDone: position.partial.done, partialMultiple: position.partial.multiple } : {}),
         ...(position.controls ? { trailMode: position.controls.mode, trailPoints: position.controls.points ?? undefined, runPastTarget: position.controls.runPastTarget, trailResumeAbove: position.controls.resumeAbove ?? undefined, smartStage: position.controls.stage, smartRisk: position.controls.risk, targetRuns: position.controls.targetRuns, highWaterMark: position.highWater, ...(position.controls.money ? { moneyTrail: position.controls.money } : {}) } : {}),
         ...(position.signal ? { entrySignal: position.signal } : {}),

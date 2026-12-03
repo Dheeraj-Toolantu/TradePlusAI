@@ -70,6 +70,10 @@ export type PdlBfJournalEntry = {
   charges: number | null;
   netPnl: number | null;
   rMultiple: number | null;
+  /** Which of the two trades: 5M (trade 1, fixed stop / R:R target) or 1M (trade 2, scale-out). Older rows lack it (= 5M). */
+  tradeType?: "5M" | "1M";
+  /** Trade 2's booked slices (T1, T2) before the last lot closed; the row totals include them. */
+  scaleOuts?: Array<{ exitTime: string; exitPrice: number; exitReason: string; quantity: number; grossPnl: number; charges: number; netPnl: number }>;
   /** Free text: ranking, checks passed, notes. */
   notes: string;
   updatedAt: string;
@@ -134,6 +138,33 @@ export function journalExitUpdate(entry: Pick<PdlBfJournalEntry, "entryPrice" | 
   };
 }
 
+/**
+ * Trade 2 (scale-out): a booked slice is added to `scaleOuts` (the row stays OPEN); the final exit closes
+ * the row with totals over every slice: quantity, volume-weighted exit price, gross / charges / net, R.
+ * A trade that booked its T1 counts as TARGET_HIT whatever closed the last lot.
+ */
+export function journalScaledExit(entry: Pick<PdlBfJournalEntry, "entryPrice" | "entryTime" | "quantity" | "riskPerUnit" | "highestPremium" | "lowestPremium" | "scaleOuts">, exit: ExitFill & { quantity: number }, slice: boolean, now = Date.now()): Partial<PdlBfJournalEntry> {
+  const gross = round2((exit.exitPrice - entry.entryPrice) * exit.quantity);
+  const charges = optionCharges(entry.entryPrice, exit.exitPrice, exit.quantity, exit.exchange ?? "NSE");
+  const leg = { exitTime: new Date(exit.exitTime).toISOString(), exitPrice: round2(exit.exitPrice), exitReason: exit.exitReason, quantity: exit.quantity, grossPnl: gross, charges, netPnl: round2(gross - charges) };
+  const highest = round2(Math.max(entry.highestPremium ?? entry.entryPrice, exit.highestPremium ?? 0, exit.exitPrice));
+  const lowest = round2(Math.min(entry.lowestPremium ?? entry.entryPrice, exit.lowestPremium ?? Infinity, exit.exitPrice));
+  if (slice) return { scaleOuts: [...(entry.scaleOuts ?? []), leg], highestPremium: highest, lowestPremium: lowest, updatedAt: new Date(now).toISOString() };
+  const legs = [...(entry.scaleOuts ?? []), leg];
+  const quantity = legs.reduce((sum, item) => sum + item.quantity, 0);
+  const exitPrice = round2(legs.reduce((sum, item) => sum + item.exitPrice * item.quantity, 0) / Math.max(quantity, 1));
+  const grossPnl = round2(legs.reduce((sum, item) => sum + item.grossPnl, 0));
+  const totalCharges = round2(legs.reduce((sum, item) => sum + item.charges, 0));
+  return {
+    status: "CLOSED", exitTime: leg.exitTime, exitPrice, exitReason: legs.map((item) => item.exitReason).join(" + "),
+    outcome: (entry.scaleOuts ?? []).length ? "TARGET_HIT" : outcomeOf(exit.exitReason),
+    highestPremium: highest, lowestPremium: lowest, holdingMinutes: round2((exit.exitTime - Date.parse(entry.entryTime)) / 60_000),
+    grossPnl, charges: totalCharges, netPnl: round2(grossPnl - totalCharges),
+    rMultiple: entry.riskPerUnit > 0 ? round2((exitPrice - entry.entryPrice) / entry.riskPerUnit) : null,
+    quantity, scaleOuts: entry.scaleOuts ?? [], updatedAt: new Date(now).toISOString(),
+  };
+}
+
 // ---- performance (spec 9 D / 14) -------------------------------------------------------------
 export type GroupStats = { trades: number; wins: number; netPnl: number; winRate: number };
 export type PdlBfPerformance = {
@@ -159,6 +190,8 @@ export type PdlBfPerformance = {
   byOutcome: Record<string, number>;
   /** PDL vs previous-4H-low trades. */
   byLevel: Record<string, GroupStats>;
+  /** Trade 1 (5-minute, fixed target) vs trade 2 (1-minute, scale-out). */
+  byTrade: Record<string, GroupStats>;
 };
 
 const premiumBucket = (price: number) => (price < 50 ? "<50" : price < 100 ? "50-100" : price < 200 ? "100-200" : price < 400 ? "200-400" : "400+");
@@ -214,6 +247,7 @@ export function performanceStats(entries: PdlBfJournalEntry[]): PdlBfPerformance
     byPremiumBucket: group((entry) => premiumBucket(entry.entryPrice)),
     byOutcome,
     byLevel: group((entry) => entry.levelKind ?? "PDL"),
+    byTrade: group((entry) => (entry.tradeType === "1M" ? "1M" : "5M")),
   };
 }
 
@@ -225,7 +259,7 @@ export const JOURNAL_COLUMNS: Array<keyof PdlBfJournalEntry> = [
   "recoveryCandles", "recoveryBodyPct", "recoveryLowerWickPct", "recoveryClosePositionPct", "recoveryRelativeVolume",
   "entryReferencePrice", "entryTime", "entryPrice", "entrySlippage", "lots", "quantity", "stopLoss", "target", "riskPerUnit", "riskReward", "plannedRisk",
   "exitTime", "exitPrice", "exitReason", "outcome", "highestPremium", "lowestPremium", "holdingMinutes",
-  "grossPnl", "charges", "netPnl", "rMultiple", "status", "mode", "tradeId", "setupId", "notes",
+  "grossPnl", "charges", "netPnl", "rMultiple", "status", "mode", "tradeType", "tradeId", "setupId", "notes",
 ];
 
 /** Times in the CSV are IST wall-clock (YYYY-MM-DD HH:MM) so the file reads naturally in a spreadsheet. */

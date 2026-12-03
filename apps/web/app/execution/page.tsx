@@ -709,7 +709,7 @@ export default function ExecutionPage() {
   const pdlAutoOn = Boolean(autoTrader?.enabled && autoTrader.strategy === "PDL_BF" && autoTrader.indices.includes(symbol));
   const selectPdlBf = useCallback(() => {
     setPdlBfView(true);
-    setMessage("PDL-BF selected (here and on the Scalper): the server places confirmed previous-day-low (1:2) and previous-4H-low (1:1.5) breakdown failures on the Scalper while auto-execute is on for the index.");
+    setMessage("PDL-BF selected (here and on the Scalper): on each previous-day / 4H low breakdown failure the server places trade 2 (3 lots, 1-minute confirmation, scaled out) and trade 1 (1 lot, 5-minute confirmation) on the best strike, through the Scalper, while auto-execute is on.");
   }, []);
   const togglePdlBfAuto = useCallback(async (enabled: boolean) => {
     try {
@@ -897,7 +897,7 @@ export default function ExecutionPage() {
           <article className="mi-card exec-strategy">
             <div className="algo-panel-head">
               {pdlBfView
-                ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:2 · 4H LOW 1:1.5</span><h2>PDL-BF · Previous Day / 4H Low Breakdown Failure</h2></div>
+                ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 1M + 5M · PDL 1:2 · 4H LOW 1:1.5</span><h2>PDL-BF · Previous Day / 4H Low Breakdown Failure</h2></div>
                 : <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>}
               <div className="exec-strategy-controls">
                 <select aria-label="Strategy" value={pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") selectPdlBf(); else selectStrategy(next as SignalStrategy); }} title="The strategy this card shows and the Scalper trades">

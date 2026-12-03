@@ -1,8 +1,8 @@
 import {
-  evaluateAllLevels, fourHourReferences, istDateOf, LEVEL_NAMES, istMinutesOf, istTimeLabel, minutesToHhmm, normaliseCandles, optionCharges, pdlBfConfig, previousDayLevels, rankCandidates, selectStrikes, validateEntry,
+  evaluateAllLevels, evaluateContract, fourHourReferences, istDateOf, LEVEL_NAMES, istMinutesOf, istTimeLabel, minutesToHhmm, normaliseCandles, optionCharges, pdlBfConfig, previousDayLevels, referencesFor, scoreStrikes, selectStrikes, validateEntry,
   type EntryQuote, type PdlBfCandle, type PdlBfConfig, type PdlBfContractInfo, type PdlBfSetup, type PdlBfState, type PreviousDayLevels, type TradeStatus,
 } from "../../../../services/strategy/src/pdl-bf/pdl-bf-engine";
-import { journalEntryOnFill, journalExitUpdate, performanceStats, type PdlBfJournalEntry } from "../../../../services/strategy/src/pdl-bf/pdl-bf-journal";
+import { journalEntryOnFill, journalExitUpdate, journalScaledExit, performanceStats, type PdlBfJournalEntry } from "../../../../services/strategy/src/pdl-bf/pdl-bf-journal";
 import { onScalperExit, valueOption, type PositionView, type ScalperContract, type ScalperPlan } from "../../../../services/paper-trading/src/smart-scalper";
 import { readSafeModeState } from "../../../../services/execution/src/safe-mode";
 import { getScalper } from "../scalper-instance";
@@ -17,14 +17,20 @@ import * as store from "./journal-store";
  * the previous 4-hour candle's low (target 1:1.5); a breakdown failure of either is placed on the
  * scalper with its own R:R. The scalper then manages the fixed stop / target, and
  * every trade is written to the PDL-BF journal with its premiums, times and P&L.
+ *
+ * Two trades per setup on ONE strike per index: trade 1 (1 lot) on the 5-minute confirmation, trade 2
+ * (3 lots) on a 1-minute close back above the level, scaled out in points (T1 lot, T2 lot or breakeven,
+ * the last lot trailed). The strike is the confirmed one with the best delta / gamma / theta score and
+ * stays locked while the index has an open PDL-BF trade; indexMode FIRST_CONFIRMED trades only the index
+ * that confirmed first until its trades exit, ALL trades every index.
  */
 
-export type ChainRow = ScalperContract & { freezeQuantity?: number };
+export type ChainRow = ScalperContract & { freezeQuantity?: number; gamma?: number };
 export type ChainSnapshot = { spot: number; expiry: string; contracts: ChainRow[]; updatedAt: number };
 export type PdlBfDeps = {
   chain(underlying: string): Promise<ChainSnapshot | null>;
-  /** The contract's 5-minute premium candles covering the previous session and today. */
-  candles(symbol: string): Promise<PdlBfCandle[]>;
+  /** The contract's premium candles: 5-minute covering the previous session and today, or 1-minute for today (trade 2). */
+  candles(symbol: string, timeframeMinutes?: number): Promise<PdlBfCandle[]>;
   now(): number;
   safety(): { blocked: string | null };
   availableFunds(): number;
@@ -54,7 +60,9 @@ type State = {
   deps: PdlBfDeps | null; origin: string; config: PdlBfConfig; configLoaded: boolean; configHistory: Array<{ at: string; config: PdlBfConfig }>;
   date: string; levels: Map<string, PreviousDayLevels | { excluded: string }>;
   candles: Map<string, { bucket: number; candles: PdlBfCandle[] }>;
-  setups: Map<string, PdlBfSetup[]>; info: Map<string, PdlBfContractInfo>;
+  setups: Map<string, PdlBfSetup[]>; setups1m: Map<string, PdlBfSetup[]>; info: Map<string, PdlBfContractInfo>;
+  /** The latest strike choice per index (delta / gamma / theta scores). */
+  strikeNotes: Map<string, string>;
   scanner: Map<string, ScannerRow[]>; signals: Map<string, ConfirmedSignal>; validation: Map<string, string>;
   placed: Map<string, Placed>; journalLoaded: boolean; journalCache: Map<string, PdlBfJournalEntry>;
   alerts: PdlBfAlert[]; lastStates: Map<string, string>; dataHealthy: Map<string, boolean>; lastScanAt: Map<string, number>;
@@ -63,7 +71,7 @@ type State = {
 
 const holder = globalThis as typeof globalThis & { __tradepulsePdlBf?: State };
 const fresh = (): State => ({
-  deps: null, origin: "", config: pdlBfConfig(), configLoaded: false, configHistory: [], date: "", levels: new Map(), candles: new Map(), setups: new Map(), info: new Map(),
+  deps: null, origin: "", config: pdlBfConfig(), configLoaded: false, configHistory: [], date: "", levels: new Map(), candles: new Map(), setups: new Map(), setups1m: new Map(), strikeNotes: new Map(), info: new Map(),
   scanner: new Map(), signals: new Map(), validation: new Map(), placed: new Map(), journalLoaded: false, journalCache: new Map(), alerts: [], lastStates: new Map(),
   dataHealthy: new Map(), lastScanAt: new Map(), counters: { breakdowns: new Set(), confirmed: new Set() },
 });
@@ -73,7 +81,8 @@ const ACTIVE: PdlBfState[] = ["BREAKDOWN_DETECTED", "WAITING_FOR_RECOVERY", "CON
 /** The scanner shows one row per contract: its most advanced setup across both levels. */
 const PRIORITY: Partial<Record<PdlBfState, number>> = { POSITION_OPEN: 6, ENTRY_PENDING: 5, CONFIRMED: 4, WAITING_FOR_RECOVERY: 3, BREAKDOWN_DETECTED: 2 };
 const headline = (setups: PdlBfSetup[]) => setups.reduce((best, setup) => ((PRIORITY[setup.state] ?? 0) > (PRIORITY[best.state] ?? 0) || ((PRIORITY[setup.state] ?? 0) === (PRIORITY[best.state] ?? 0) && (PRIORITY[setup.state] ?? 0) > 0 && (setup.events.at(-1)?.at ?? 0) > (best.events.at(-1)?.at ?? 0)) ? setup : best), setups[0]);
-const levelName = (setup: PdlBfSetup) => LEVEL_NAMES[setup.reference.kind];
+/** "PDL" / "4H low", with "(1m)" for trade 2's 1-minute setups. */
+const levelName = (setup: PdlBfSetup) => `${LEVEL_NAMES[setup.reference.kind]}${/^[A-Z0-9]+1M:/.test(setup.setupId) ? " (1m)" : ""}`;
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const norm = (value: string) => value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 const optionTypeOf = (row: ChainRow): "CE" | "PE" => (row.contract === "PUT" ? "PE" : "CE");
@@ -85,8 +94,8 @@ function defaultDeps(): PdlBfDeps {
       if (!body || !Array.isArray(body.contracts) || !(Number(body.spot) > 0)) return null;
       return { spot: Number(body.spot), expiry: String(body.expiry ?? ""), contracts: body.contracts.map((row) => ({ ...row, expiry: row.expiry || String(body.expiry ?? "") })), updatedAt: Date.parse(String(body.updatedAt ?? "")) || Date.now() };
     },
-    candles: async (symbol) => {
-      const body = await fetch(`${state.origin}/api/market-data/option-history?symbol=${encodeURIComponent(symbol)}&timeframe=${state.config.timeframeMinutes}m&days=7`, { cache: "no-store", signal: AbortSignal.timeout(20_000) }).then((response) => response.json()).catch(() => null) as { candles?: PdlBfCandle[] } | null;
+    candles: async (symbol, timeframeMinutes = state.config.timeframeMinutes) => {
+      const body = await fetch(`${state.origin}/api/market-data/option-history?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframeMinutes}m&days=${timeframeMinutes === 1 ? 1 : 7}`, { cache: "no-store", signal: AbortSignal.timeout(20_000) }).then((response) => response.json()).catch(() => null) as { candles?: PdlBfCandle[] } | null;
       return Array.isArray(body?.candles) ? body!.candles : [];
     },
     now: () => Date.now(),
@@ -118,6 +127,9 @@ export function migrateWindow(saved: Record<string, unknown>): Record<string, un
   if (out.entryStartMinutes === 9 * 60 + 20 || out.entryStartMinutes === "09:20") delete out.entryStartMinutes;
   if (out.entryEndMinutes === 14 * 60 + 45 || out.entryEndMinutes === "14:45") delete out.entryEndMinutes;
   if (out.setupTimeoutCandles === 12) delete out.setupTimeoutCandles;
+  // Two trades per setup across up to three indices: the old default cap (3) and index list move too.
+  if (out.maxTradesPerDay === 3) delete out.maxTradesPerDay;
+  if (Array.isArray(out.underlyings) && out.underlyings.length === 1 && out.underlyings[0] === "NIFTY") delete out.underlyings;
   return out;
 }
 
@@ -140,20 +152,21 @@ function rollDay(now: number) {
   const today = istDateOf(now);
   if (state.date === today) return;
   state.date = today;
-  state.levels.clear(); state.candles.clear(); state.setups.clear(); state.scanner.clear(); state.signals.clear(); state.validation.clear();
+  state.levels.clear(); state.candles.clear(); state.setups.clear(); state.setups1m.clear(); state.strikeNotes.clear(); state.scanner.clear(); state.signals.clear(); state.validation.clear();
   state.lastStates.clear(); state.counters = { breakdowns: new Set(), confirmed: new Set() };
   for (const [setupId, placed] of state.placed) if (!setupId.includes(`:${today}:`)) state.placed.delete(setupId);
 }
 
 /** Today's candles are re-read only after a new candle has completed (or while the latest is missing). */
-async function candlesFor(symbol: string, now: number) {
-  const interval = state.config.timeframeMinutes * 60_000;
+async function candlesFor(symbol: string, now: number, timeframeMinutes = state.config.timeframeMinutes) {
+  const interval = timeframeMinutes * 60_000;
   const lastCompletedStart = Math.floor((now + 330 * 60_000) / interval) * interval - 330 * 60_000 - interval;
-  const cached = state.candles.get(symbol);
+  const key = timeframeMinutes === state.config.timeframeMinutes ? symbol : `${symbol}@${timeframeMinutes}m`;
+  const cached = state.candles.get(key);
   if (cached && cached.bucket >= lastCompletedStart) return cached.candles;
-  const candles = normaliseCandles(await deps().candles(symbol).catch(() => [] as PdlBfCandle[]));
+  const candles = normaliseCandles(await deps().candles(symbol, timeframeMinutes).catch(() => [] as PdlBfCandle[]));
   const hasLatest = candles.some((candle) => candle.time >= lastCompletedStart);
-  if (candles.length) state.candles.set(symbol, { bucket: hasLatest ? lastCompletedStart : -Infinity, candles });
+  if (candles.length) state.candles.set(key, { bucket: hasLatest ? lastCompletedStart : -Infinity, candles });
   return candles.length ? candles : cached?.candles ?? [];
 }
 
@@ -201,6 +214,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   underlying = underlying.toUpperCase();
   if (!PDL_BF_INDICES.has(underlying)) return { placed: false, waiting: false, error: "PDL-BF trades NIFTY, BANKNIFTY and SENSEX options.", summary: "" };
   await ensureConfig();
+  if (!state.config.underlyings.includes(underlying)) return { placed: false, waiting: true, summary: `PDL-BF: ${underlying} is not in the strategy's index list (${state.config.underlyings.join(", ")})` };
   await ensureJournal();
   const now = deps().now();
   rollDay(now);
@@ -226,7 +240,8 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   const priorDates = history.flatMap(({ candles }) => [...new Set(candles.map((candle) => istDateOf(candle.time)))].filter((date) => date < state.date));
   const referenceDate = priorDates.sort().at(-1);
   const scanner: ScannerRow[] = [];
-  const pending: Array<{ setup: PdlBfSetup; quote: EntryQuote; row: ChainRow }> = [];
+  const pending: Array<{ setup: PdlBfSetup; quote: EntryQuote; row: ChainRow; kind: "5M" | "1M" }> = [];
+  const config1m: typeof config = { ...config, timeframeMinutes: 1 };
   for (const { row, candles } of history) {
     const optionType = optionTypeOf(row);
     const info: PdlBfContractInfo = { symbol: row.symbol, underlying, optionType, strike: row.strike, expiry: row.expiry, lotSize: row.lotSize, tickSize: row.tickSize || 0.05, freezeQuantity: row.freezeQuantity };
@@ -244,12 +259,29 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     const base = { underlying, symbol: row.symbol, optionType, strike: row.strike, expiry: row.expiry, ltp: row.premium || null, updatedAt: new Date(now).toISOString() };
     if ("excluded" in levels) { scanner.push({ ...base, pdl: null, pdh: null, pdc: null, previousSessionDate: null, breakdownLow: null, state: "EXCLUDED", note: levels.excluded, setupId: null, p4hl: null, levelKind: null }); continue; }
     // Both levels: the previous day low and the previous 4H candle's low (each its own setup and R:R).
-    const setups = evaluateAllLevels({ contract: info, levels, candles, now, ltp: row.premium > 0 ? { price: row.premium, at: chain.updatedAt } : null, config, trades: tradesFor(row.symbol) });
+    const ltp = row.premium > 0 ? { price: row.premium, at: chain.updatedAt } : null;
+    const trades = tradesFor(row.symbol);
+    const setups = evaluateAllLevels({ contract: info, levels, candles, now, ltp, config, trades });
     state.setups.set(row.symbol, setups);
-    const setup = headline(setups);
+    // Trade 2: the same levels on 1-minute candles (a 1-minute close back above the level), fetched only
+    // for contracts that have come near a level today (or already have a live 1-minute setup).
+    let setups1m: PdlBfSetup[] = [];
+    if (config.trade2Enabled) {
+      const references = referencesFor(candles, levels, now, config);
+      const todayLows = candles.filter((candle) => istDateOf(candle.time) === state.date).map((candle) => candle.low);
+      const lowest = Math.min(...todayLows, row.premium > 0 ? row.premium : Infinity);
+      const near = references.some((reference) => lowest <= reference.level * 1.03);
+      const live = (state.setups1m.get(row.symbol) ?? []).some((item) => ACTIVE.includes(item.state));
+      if (near || live) {
+        const minute = await candlesFor(row.symbol, now, 1);
+        if (minute.length) setups1m = references.flatMap((reference) => evaluateContract({ contract: info, levels, candles: minute, now, ltp, config: config1m, trades, reference, idSuffix: "1M" }));
+      }
+      state.setups1m.set(row.symbol, setups1m);
+    }
+    const setup = headline([...setups, ...setups1m]);
     const p4hl = fourHourReferences(candles, levels, now, config).at(-1)?.level ?? null;
-    for (const item of setups) trackTransitions(underlying, item, row.premium || null);
-    for (const item of setups) if (item.confirmation) state.signals.set(item.setupId, signalOf(underlying, item));
+    for (const item of [...setups, ...setups1m]) trackTransitions(underlying, item, row.premium || null);
+    for (const item of [...setups, ...setups1m]) if (item.confirmation) state.signals.set(item.setupId, signalOf(underlying, item));
     const near = setup.state === "SCANNING" && row.premium > 0 && row.premium <= levels.previousDayLow * 1.02;
     if (near && state.lastStates.get(`${setup.setupId}:near`) !== "1") {
       state.lastStates.set(`${setup.setupId}:near`, "1");
@@ -257,7 +289,9 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     }
     scanner.push({ ...base, pdl: levels.previousDayLow, pdh: levels.previousDayHigh, pdc: levels.previousDayClose, previousSessionDate: levels.previousSessionDate, breakdownLow: setup.lowestAfterBreakdown === null ? null : round2(setup.lowestAfterBreakdown), state: setup.state, note: setup.events.at(-1)?.text ?? (near ? "Approaching PDL" : ""), setupId: setup.setupId, p4hl, levelKind: setup.reference.kind });
     // Every setup in its entry candle, whichever level it came from, goes to the scalper.
-    for (const item of setups) if (item.state === "ENTRY_PENDING") pending.push({ setup: item, row, quote: { ltp: row.premium, bid: row.bid, ask: row.ask, volume: row.volume, openInterest: row.openInterest, at: chain.updatedAt } });
+    const quote = { ltp: row.premium, bid: row.bid, ask: row.ask, volume: row.volume, openInterest: row.openInterest, at: chain.updatedAt };
+    for (const item of setups) if (item.state === "ENTRY_PENDING") pending.push({ setup: item, row, quote, kind: "5M" });
+    for (const item of setups1m) if (item.state === "ENTRY_PENDING") pending.push({ setup: item, row, quote, kind: "1M" });
   }
   state.scanner.set(underlying, scanner.sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType)));
 
@@ -265,7 +299,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   // One contract can confirm on both levels at once: one candidate per contract and entry candle
   // (the previous-day-low setup comes first in evaluation order, so it is the one kept).
   const seen = new Set<string>();
-  const candidates = pending.filter((item) => { const key = `${item.row.symbol}:${item.setup.entryWindowStart}`; if (seen.has(key)) return false; seen.add(key); return true; });
+  const candidates = pending.filter((item) => { const key = `${item.row.symbol}:${item.kind}:${item.setup.entryWindowStart}`; if (seen.has(key)) return false; seen.add(key); return true; });
   const waitText = `PDL-BF ${underlying}: ${scanner.filter((row) => row.state !== "EXCLUDED").length} contracts scanned, ${watching.length} in breakdown awaiting recovery${watching.length ? ` (${watching.slice(0, 3).map((row) => row.symbol).join(", ")})` : ""}`;
   if (!candidates.length) return { placed: false, waiting: true, summary: waitText };
   if (!options.place) return { placed: false, waiting: true, summary: `${waitText}; ${candidates.length} confirmed setup(s) in their entry candle (auto-execute is off)` };
@@ -276,73 +310,126 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     return { placed: false, waiting: false, error: blocked, summary: "" };
   }
   const scalper = getScalper();
-  const open = await scalper.currentEngineTrade();
-  if (open) {
-    for (const item of candidates) noteValidation(underlying, item.setup, `Skipped: a trade is already open (${open.label})`);
-    return { placed: false, waiting: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${open.label}): PDL-BF waits until it exits.`, summary: "" };
+  // Another strategy's engine trade blocks PDL-BF (and an open PDL-BF trade blocks the others).
+  const other = await scalper.currentEngineTrade((position) => position.trail?.rule !== "PDL_BF");
+  if (other) {
+    for (const item of candidates) noteValidation(underlying, item.setup, `Skipped: a trade is already open (${other.label})`);
+    return { placed: false, waiting: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${other.label}): PDL-BF waits until it exits.`, summary: "" };
   }
+  const pdlOpen = (await scalper.snapshot()).positions.filter((position) => position.status === "OPEN" && position.trail?.rule === "PDL_BF");
+  // FIRST_CONFIRMED: the index that confirmed first keeps the strategy until its trades have exited.
+  const elsewhere = config.indexMode === "FIRST_CONFIRMED" ? pdlOpen.find((position) => position.underlying !== underlying) : undefined;
+  if (elsewhere) {
+    const text = `First-confirmed mode: PDL-BF is trading ${elsewhere.underlying} (${elsewhere.label}); ${underlying} waits until it exits`;
+    for (const item of candidates) noteValidation(underlying, item.setup, `Skipped: ${text}`);
+    return { placed: false, waiting: false, error: text, summary: "" };
+  }
+  // One strike per index: an open PDL-BF trade on this index locks its strike for the second trade.
+  const locked = pdlOpen.find((position) => position.underlying === underlying)?.legs[0]?.symbol ?? null;
+  let pool = locked ? candidates.filter((item) => norm(item.row.symbol) === norm(locked)) : candidates;
+  const lockText = `One strike per index: ${underlying} is trading ${locked}; setups on other strikes are skipped`;
+  for (const item of candidates) if (!pool.includes(item)) noteValidation(underlying, item.setup, `Skipped: ${lockText}`);
+  if (!pool.length) return { placed: false, waiting: false, error: lockText, summary: "" };
+  if (!locked) {
+    // Several strikes confirmed: the one that can move best by delta, gamma and theta.
+    const rows = [...new Map(pool.map((item) => [item.row.symbol, item.row])).values()];
+    const scores = scoreStrikes(rows.map((row) => ({ symbol: row.symbol, optionType: optionTypeOf(row), strike: row.strike, premium: row.premium, delta: row.delta, gamma: row.gamma, theta: row.theta, iv: row.iv, expiry: row.expiry })), chain.spot, state.date, config);
+    const best = scores.find((score) => score.eligible);
+    state.strikeNotes.set(underlying, scores.map((score) => `${score.symbol}: ${score.note}`).join(" | "));
+    if (!best) {
+      const text = `No confirmed strike inside the delta band ${config.minDelta}-${config.maxDelta} (${scores.map((score) => `${score.symbol} Δ ${score.delta}`).join(", ")})`;
+      for (const item of pool) noteValidation(underlying, item.setup, `Skipped: ${text}`);
+      return { placed: false, waiting: false, error: text, summary: "" };
+    }
+    for (const item of pool) if (item.row.symbol !== best.symbol) noteValidation(underlying, item.setup, `Skipped: ${best.symbol} has the better strike score (${best.score} vs ${scores.find((score) => score.symbol === item.row.symbol)?.score ?? "--"})`);
+    pool = pool.filter((item) => item.row.symbol === best.symbol);
+  }
+  // Per strike, at most one trade 1 and one trade 2 at a time (a contract confirming on both levels, or
+  // a second level later, does not stack a third position): trade 2 is the one with the scale-out ladder.
+  const openKinds = new Set(pdlOpen.map((position) => `${norm(position.legs[0]?.symbol ?? "")}:${position.ladder ? "1M" : "5M"}`));
+  const busy = pool.filter((item) => openKinds.has(`${norm(item.row.symbol)}:${item.kind}`));
+  for (const item of busy) noteValidation(underlying, item.setup, `Skipped: ${item.row.symbol} already has an open ${item.kind === "1M" ? "trade 2 (1m)" : "trade 1 (5m)"}`);
+  pool = pool.filter((item) => !busy.includes(item));
+  if (!pool.length) return { placed: false, waiting: false, blockedByOpenTrade: false, error: `PDL-BF ${underlying}: ${busy.map((item) => item.row.symbol).join(", ")} already in trade`, summary: "" };
+  // Trade 2 (1-minute) first: it normally confirms before the 5-minute candle completes.
+  pool.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "1M" ? -1 : 1));
   const stats = await scalper.ruleStats("PDL_BF");
-  // Section 7: rank simultaneous confirmations (logged); ranking never overrides the risk checks.
-  const ranked = rankCandidates(candidates.map(({ setup, quote }) => ({ setup, quote })), config.ranking);
+  let tradesToday = stats.trades;
   const reasons: string[] = [];
-  for (const [rank, candidate] of ranked.entries()) {
-    const row = candidates.find((item) => item.setup.setupId === candidate.setup.setupId)!.row;
-    const decision = validateEntry(candidate.setup, candidate.quote, now, config, { tradesToday: stats.trades, realizedToday: stats.realized, availableFunds: deps().availableFunds() });
+  const placedViews: PositionView[] = [];
+  const summaries: string[] = [];
+  const scale = config.scaleOut[underlying as keyof typeof config.scaleOut];
+  for (const candidate of pool) {
+    const { row, setup, kind } = candidate;
+    const oneMinute = kind === "1M";
+    const tradeName = oneMinute ? `trade 2 (1m, ${config.trade2Lots} lots)` : `trade 1 (5m, ${config.trade1Lots} lot${config.trade1Lots === 1 ? "" : "s"})`;
+    const decision = validateEntry(setup, candidate.quote, now, config, { tradesToday, realizedToday: stats.realized, availableFunds: deps().availableFunds() }, oneMinute ? { lots: config.trade2Lots, pointTarget: scale.t2Points } : { lots: config.trade1Lots });
     if (!decision.ok) {
-      reasons.push(`${row.symbol}: ${decision.reason}`);
-      noteValidation(underlying, candidate.setup, `Entry validation failed: ${decision.reason} (${decision.checks.filter((check) => !check.passed).map((check) => check.label).join("; ")})`);
+      reasons.push(`${row.symbol} ${tradeName}: ${decision.reason}`);
+      noteValidation(underlying, setup, `Entry validation failed: ${decision.reason} (${decision.checks.filter((check) => !check.passed).map((check) => check.label).join("; ")})`);
       continue;
     }
-    noteValidation(underlying, candidate.setup, `Entry validation passed (rank ${rank + 1}/${ranked.length} by ${config.ranking})`);
+    noteValidation(underlying, setup, `Entry validation passed (${tradeName})`);
     const plan = decision.plan;
     const lot = row.lotSize;
     const exchange = underlying === "SENSEX" ? "BSE" : "NSE";
     const chargesPerLotAtStop = optionCharges(plan.entryReference, plan.stopLoss, lot, exchange);
-    const setup = candidate.setup;
     const rr = setup.reference.riskReward;
     const name = levelName(setup);
+    const exits = oneMinute
+      ? `1 lot at +${scale.t1Points} pts (stop → breakeven), 1 lot at +${scale.t2Points} pts or breakeven, the last lot trailed ${scale.trailPoints} pts (never below breakeven)`
+      : `target 1:${rr}`;
     const scalperPlan: ScalperPlan = {
-      kind: "SCALP", side: candidate.setup.contract.optionType,
+      kind: "SCALP", side: setup.contract.optionType,
       legs: [{ symbol: row.symbol, contract: row.contract, strike: row.strike, side: "BUY", price: plan.entryReference, valuation: valueOption(row, chain.spot) }],
       lots: plan.lots, quantity: plan.quantity, entry: plan.entryReference, stop: plan.stopLoss, target: plan.target,
-      riskPerLot: round2(plan.riskPerUnit * lot), rewardPerLot: round2((plan.target - plan.entryReference) * lot), riskReward: rr,
+      riskPerLot: round2(plan.riskPerUnit * lot), rewardPerLot: round2((plan.target - plan.entryReference) * lot), riskReward: oneMinute ? plan.riskReward : rr,
       spot: { entry: chain.spot, stop: 0, target: 0 },
-      reason: `PDL-BF (${name}): ${row.symbol} broke its ${name} ₹${setup.reference.level} and a ${config.timeframeMinutes}m candle closed back above it (₹${setup.confirmation!.close}); SL = confirmation low ₹${plan.stopLoss}, target 1:${rr}`,
+      reason: `PDL-BF ${tradeName} (${name}): ${row.symbol} broke its ${name} ₹${setup.reference.level} and a ${oneMinute ? 1 : config.timeframeMinutes}m candle closed back above it (₹${setup.confirmation!.close}); SL = confirmation low ₹${plan.stopLoss}; ${exits}`,
       trail: { rule: "PDL_BF", costPerUnit: round2(optionCharges(plan.entryReference, plan.entryReference, plan.quantity, exchange) / plan.quantity) },
-      risk: { maxEntry: plan.maxEntry, maxTarget: 0, minRiskReward: round2(rr - 0.01), stopGap: (row.tickSize || 0.05) * 2, feesAtStopPerLot: chargesPerLotAtStop, lotSize: lot },
+      risk: {
+        maxEntry: plan.maxEntry, maxTarget: 0, minRiskReward: oneMinute ? 0 : round2(rr - 0.01), stopGap: (row.tickSize || 0.05) * 2, feesAtStopPerLot: chargesPerLotAtStop, lotSize: lot, fixedLots: plan.lots,
+        ...(oneMinute ? { ladder: { t1Points: scale.t1Points, t2Points: scale.t2Points, trailPoints: scale.trailPoints, t1Lots: 1, t2Lots: 1 } } : {}),
+      },
     };
-    alert({ level: "INFO", type: "ORDER_SUBMITTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry order submitted (paper, ${name} 1:${rr}): BUY ${plan.quantity} ${row.symbol} near ₹${plan.entryReference} · SL ₹${plan.stopLoss} · target ₹${plan.target}` });
+    alert({ level: "INFO", type: "ORDER_SUBMITTED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry order submitted (paper, ${tradeName}, ${name}): BUY ${plan.quantity} ${row.symbol} near ₹${plan.entryReference} · SL ₹${plan.stopLoss} · ${exits}` });
     const result = await scalper.place(underlying, scalperPlan, chain.contracts, {
-      setupId: candidate.setup.setupId,
+      setupId: setup.setupId,
       settings: { maxLossPerTrade: config.maxRiskPerTrade, maxDailyLoss: config.maxDailyLoss, maxTrades: 20, lots: config.maxLots, smartTrail: false, runPastTarget: false },
       ruleLimits: { maxTrades: config.maxTradesPerDay, maxConsecutiveLosses: 99 },
     });
     if (!result.placed || !("position" in result) || !result.position) {
       const error = String((result as { error?: string }).error ?? "refused");
-      reasons.push(`${row.symbol}: ${error}`);
-      alert({ level: "WARN", type: "ORDER_REJECTED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry rejected: ${error}. No position assumed.` });
-      noteValidation(underlying, candidate.setup, `Entry rejected: ${error}`);
+      reasons.push(`${row.symbol} ${tradeName}: ${error}`);
+      alert({ level: "WARN", type: "ORDER_REJECTED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `Entry rejected (${tradeName}): ${error}. No position assumed.` });
+      noteValidation(underlying, setup, `Entry rejected: ${error}`);
       if ((result as { blockedByOpenTrade?: boolean }).blockedByOpenTrade) break;
       continue;
     }
+    tradesToday += 1;
     const position = result.position;
     ensureScalperMonitor(state.origin || undefined);
     // FR-07 / FR-09: the journal records the ACTUAL fill, quantity, stop and the target re-derived from it.
-    const entry = journalEntryOnFill(candidate.setup, {
-      tradeId: position.id, entryTime: Date.parse(position.openedAt) || now, entryPrice: position.entry, quantity: position.quantity, lots: Math.round(position.quantity / lot),
-      stopLoss: position.stop ?? plan.stopLoss, target: position.target ?? plan.target, entryReference: plan.entryReference, mode: "PAPER",
-      notes: `${name} setup (1:${rr}); ranked ${rank + 1}/${ranked.length} by ${config.ranking}; entry gap ${plan.entryGapPct}%; spread ${round2(((row.ask - row.bid) / (row.premium || 1)) * 100)}%; volume ${row.volume}; OI ${row.openInterest}`,
-    }, now);
+    const entry: PdlBfJournalEntry = {
+      ...journalEntryOnFill(setup, {
+        tradeId: position.id, entryTime: Date.parse(position.openedAt) || now, entryPrice: position.entry, quantity: position.quantity, lots: Math.round(position.quantity / lot),
+        stopLoss: position.stop ?? plan.stopLoss, target: position.target ?? plan.target, entryReference: plan.entryReference, mode: "PAPER",
+        notes: `${tradeName}; ${name} setup; ${exits}; ${state.strikeNotes.get(underlying)?.split(" | ").find((item) => item.startsWith(row.symbol)) ?? `strike locked to the open ${underlying} trade`}; entry gap ${plan.entryGapPct}%; volume ${row.volume}; OI ${row.openInterest}`,
+      }, now),
+      tradeType: kind,
+    };
     state.journalCache.set(entry.tradeId, entry);
-    state.placed.set(candidate.setup.setupId, { symbol: row.symbol, tradeId: position.id, status: { state: "POSITION_OPEN" } });
+    state.placed.set(setup.setupId, { symbol: row.symbol, tradeId: position.id, status: { state: "POSITION_OPEN" } });
     void store.saveJournalEntry(entry).catch((error: unknown) => console.warn("PDL-BF journal write failed:", error instanceof Error ? error.message : error));
-    void store.saveSignal({ ...signalRecord(underlying, candidate.setup), state: "POSITION_OPEN", entryReferencePrice: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target }).catch(() => undefined);
-    const signal = state.signals.get(candidate.setup.setupId);
-    if (signal) state.signals.set(candidate.setup.setupId, { ...signal, entryReference: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target, state: "POSITION_OPEN", validation: "Placed" });
-    const summary = `PDL-BF ${underlying}: BUY ${row.symbol} × ${position.quantity} @ ₹${position.entry} (signal ₹${plan.entryReference}) · SL ₹${position.stop} · T ₹${position.target} (1:${rr}) · ${name} ₹${setup.reference.level}`;
-    alert({ level: "INFO", type: "ORDER_FILLED", underlying, symbol: row.symbol, optionType: candidate.setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: position.entry, state: "POSITION_OPEN", text: `Entry filled (paper): ${summary}` });
-    return { placed: true, waiting: false, summary, position };
+    void store.saveSignal({ ...signalRecord(underlying, setup), state: "POSITION_OPEN", entryReferencePrice: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target }).catch(() => undefined);
+    const signal = state.signals.get(setup.setupId);
+    if (signal) state.signals.set(setup.setupId, { ...signal, entryReference: plan.entryReference, stopLoss: entry.stopLoss, target: entry.target, state: "POSITION_OPEN", validation: "Placed" });
+    const summary = `PDL-BF ${underlying} ${tradeName}: BUY ${row.symbol} × ${position.quantity} @ ₹${position.entry} (signal ₹${plan.entryReference}) · SL ₹${position.stop} · T ₹${position.target}${oneMinute ? ` (T1 ₹${position.ladder?.t1.price})` : ` (1:${rr})`} · ${name} ₹${setup.reference.level}`;
+    alert({ level: "INFO", type: "ORDER_FILLED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: position.entry, state: "POSITION_OPEN", text: `Entry filled (paper): ${summary}` });
+    placedViews.push(position);
+    summaries.push(summary);
   }
+  if (placedViews.length) return { placed: true, waiting: false, summary: summaries.join(" | "), position: placedViews[0] };
   return { placed: false, waiting: false, error: `PDL-BF entry skipped: ${reasons.join("; ")}`, reasons, summary: "" };
 }
 
@@ -383,14 +470,23 @@ function signalOf(underlying: string, setup: PdlBfSetup): ConfirmedSignal {
 /** Exit fills from the scalper update the journal: exit premium, time, reason, gross / net P&L and R. */
 async function onExit(view: PositionView) {
   if (view.trail?.rule !== "PDL_BF") return;
+  const slice = /-p[0-9a-z]+$/.test(view.id);
   const tradeId = view.id.replace(/-p[0-9a-z]+$/, "");
   const entry = state.journalCache.get(tradeId) ?? await store.readJournalEntry(tradeId).catch(() => null);
   if (!entry) return;
   const exitAt = Date.parse(view.exitAt ?? "") || deps().now();
-  const update = journalExitUpdate(entry, { exitTime: exitAt, exitPrice: view.exitValue ?? view.value, exitReason: view.exitReason ?? "EXIT", quantity: view.quantity, highestPremium: view.highWater, lowestPremium: view.lowWater ?? null, exchange: view.underlying === "SENSEX" ? "BSE" : "NSE" });
+  const exit = { exitTime: exitAt, exitPrice: view.exitValue ?? view.value, exitReason: view.exitReason ?? "EXIT", quantity: view.quantity, highestPremium: view.highWater, lowestPremium: view.lowWater ?? null, exchange: (view.underlying === "SENSEX" ? "BSE" : "NSE") as "NSE" | "BSE" };
+  // Trade 2 books its T1 / T2 lots as slices; the row closes with totals when the last lot exits.
+  const scaled = slice || entry.tradeType === "1M";
+  const update = scaled ? journalScaledExit(entry, exit, slice) : journalExitUpdate(entry, exit);
   const merged = { ...entry, ...update } as PdlBfJournalEntry;
   state.journalCache.set(tradeId, merged);
   await store.updateJournalEntry(tradeId, update).catch((error: unknown) => console.warn("PDL-BF journal exit write failed:", error instanceof Error ? error.message : error));
+  if (slice) {
+    const booked = merged.scaleOuts?.at(-1);
+    alert({ level: "INFO", type: "SCALE_OUT", underlying: entry.underlying, symbol: entry.symbol, optionType: entry.optionType, strike: entry.strike, expiry: entry.expiry, pdl: entry.previousDayLow, price: booked?.exitPrice ?? null, state: "POSITION_OPEN", text: `${entry.symbol} ${view.exitReason === "SCALE_OUT_T1" ? "T1" : "T2"} booked: ${booked?.quantity} @ ₹${booked?.exitPrice} (net ₹${booked?.netPnl})${view.exitReason === "SCALE_OUT_T1" ? "; stop moved to breakeven" : "; last lot trailing"}` });
+    return;
+  }
   const status: TradeStatus = { state: merged.outcome === "TARGET_HIT" ? "TARGET_HIT" : merged.outcome === "STOPLOSS_HIT" ? "STOPLOSS_HIT" : "CLOSED", exitAt };
   for (const [setupId, placed] of state.placed) if (placed.tradeId === tradeId) { state.placed.set(setupId, { ...placed, status }); const signal = state.signals.get(setupId); if (signal) state.signals.set(setupId, { ...signal, state: status.state === "CLOSED" ? "EXPIRED" : status.state }); }
   alert({
@@ -435,6 +531,7 @@ export async function pdlBfDashboard() {
       ...performanceStats(rows),
     },
     alerts: state.alerts.slice(0, 60),
+    strikeSelection: Object.fromEntries(state.strikeNotes),
     entryWindow: `${minutesToHhmm(state.config.entryStartMinutes)}-${minutesToHhmm(state.config.entryEndMinutes)} IST`,
     marketMinutes: istMinutesOf(deps().now()),
   };

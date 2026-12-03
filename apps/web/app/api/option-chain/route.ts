@@ -30,6 +30,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
   const iv = num(greeks.iv);
   const delta = num(greeks.delta);
   const theta = num(greeks.theta);
+  const gamma = num(greeks.gamma);
   const openInterest = num(side?.open_interest);
   const volume = num(side?.volume);
   // Groww chain rows carry LTP but not live bid/ask; approximate the spread from IV.
@@ -53,6 +54,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
     iv: Math.round(iv * 100) / 100,
     delta: Math.round(delta * 1000) / 1000,
     theta: Math.round(theta * 100) / 100,
+    gamma: Math.round(gamma * 1e6) / 1e6,
     lotSize,
     tickSize,
     freezeQuantity,
