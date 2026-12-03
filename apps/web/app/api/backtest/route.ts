@@ -10,6 +10,7 @@ import { dataFingerprint, intradayBuyAndHold, specSensitivity, validateMinuteBar
 import { optimizeSettings, precomputeSignals } from "../../../../../services/backtest/src/optimizer";
 import { BACKTEST_SYMBOLS, loadBacktestData, validateRange, validateSourceRange, type BacktestSource } from "../../../lib/backtest-data";
 import { runPythonModule } from "../../../lib/python";
+import { featureOff } from "../../../lib/features";
 
 const STRATEGIES: Record<StrategyId, string> = {
   MTF_AI: "AI multi-timeframe (1D/15m/5m/1m + candle psychology)",
@@ -62,6 +63,8 @@ function settingsFrom(raw: Record<string, unknown>): BacktestSettings {
 }
 
 export async function GET() {
+  const off = featureOff("BACKTESTING");
+  if (off) return off;
   return NextResponse.json({ strategies: Object.entries(STRATEGIES).map(([id, label]) => ({ id, label })), symbols: BACKTEST_SYMBOLS, defaults: DEFAULT_BACKTEST_SETTINGS });
 }
 
@@ -70,6 +73,8 @@ export async function GET() {
  * Paper simulation only: nothing here touches a broker.
  */
 export async function POST(request: Request) {
+  const off = featureOff("BACKTESTING");
+  if (off) return off;
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
   const strategy = String(body.strategy ?? "MTF_AI") as StrategyId;
   const symbol = String(body.symbol ?? "NIFTY").toUpperCase();

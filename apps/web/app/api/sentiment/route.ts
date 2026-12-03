@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { getSentiment } from "../../../lib/sentiment";
+import { featureOff } from "../../../lib/features";
 
 // `?refresh=1` forces a fresh scan (rate-limited in getSentiment) for the panel's Refresh button.
 export async function GET(request?: Request) {
+  const off = featureOff("SENTIMENT");
+  if (off) return off;
   const force = request ? new URL(request.url).searchParams.get("refresh") === "1" : false;
   try {
     const sentiment = await getSentiment({ wait: true, force });
