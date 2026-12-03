@@ -16,12 +16,13 @@ type Group = { trades: number; wins: number; netPnl: number; winRate: number };
 type Performance = {
   totalBreakdowns: number; confirmedSignals: number; today: { breakdowns: number; confirmed: number }; executedTrades: number; openTrades: number; winningTrades: number; losingTrades: number;
   winRate: number; averageWin: number; averageLoss: number; profitFactor: number | null; grossPnl: number; charges: number; netPnl: number; maxDrawdown: number; maxConsecutiveLosses: number;
-  averageHoldingMinutes: number; averageR: number; byOptionType: Record<string, Group>; byExpiry: Record<string, Group>; byWeekday: Record<string, Group>; byOutcome: Record<string, number>; byLevel?: Record<string, Group>;
+  averageHoldingMinutes: number; averageR: number; byOptionType: Record<string, Group>; byExpiry: Record<string, Group>; byWeekday: Record<string, Group>; byOutcome: Record<string, number>; byLevel?: Record<string, Group>; byTrade?: Record<string, Group>;
 };
 type Alert = { at: string; level: string; type: string; text: string };
 type Config = Record<string, unknown> & { underlyings: string[]; optionTypes: string[]; entryStartMinutes: number; entryEndMinutes: number };
 type AutoTrader = { enabled: boolean; strategy: string; indices: string[]; lastByIndex: Record<string, { status: string; text: string; at: string }>; openTrade: { label: string; stop: number | null; target: number | null } | null };
-type Dashboard = { config: Config; scanner: Record<string, Row[]>; signals: Signal[]; positions: Position[]; journal: Journal[]; performance: Performance; alerts: Alert[]; autoTrader: AutoTrader; entryWindow: string; lastScanAt: Record<string, string> };
+type ScaleOut = { t1Points: number; t2Points: number; trailPoints: number };
+type Dashboard = { strikeSelection?: Record<string, string>; config: Config; scanner: Record<string, Row[]>; signals: Signal[]; positions: Position[]; journal: Journal[]; performance: Performance; alerts: Alert[]; autoTrader: AutoTrader; entryWindow: string; lastScanAt: Record<string, string> };
 type Backtest = { underlying: string; contracts: number; days: string[]; breakdowns: number; confirmedSetups: number; trades: Journal[]; performance: Performance; assumptions: string[]; skipped: Array<{ reason: string }>; error?: string };
 
 const INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"];
@@ -30,6 +31,8 @@ const n = (value: unknown, digits = 2) => { const num = Number(value); return va
 const ist = (iso: unknown, withDate = false) => { const ms = Date.parse(String(iso ?? "")); if (!Number.isFinite(ms)) return "--"; const text = new Date(ms + 330 * 60_000).toISOString(); return withDate ? `${text.slice(5, 10)} ${text.slice(11, 16)}` : text.slice(11, 16); };
 const tone = (value: unknown) => (Number(value) > 0 ? "gain" : Number(value) < 0 ? "loss" : "");
 const hhmm = (minutes: unknown) => { if (typeof minutes === "string" && minutes.includes(":")) return minutes; const m = Number(minutes); return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; };
+const DEFAULT_SCALE: Record<string, ScaleOut> = { NIFTY: { t1Points: 15, t2Points: 25, trailPoints: 15 }, SENSEX: { t1Points: 20, t2Points: 40, trailPoints: 20 }, BANKNIFTY: { t1Points: 20, t2Points: 40, trailPoints: 20 } };
+const scaleOf = (config: Config | null | undefined, underlying: string): ScaleOut => ({ ...DEFAULT_SCALE[underlying], ...((config?.scaleOut as Record<string, ScaleOut> | undefined)?.[underlying] ?? {}) });
 /** Which level a setup / trade came from (older rows predate the 4H level and are PDL). */
 const LEVEL_LABEL = (kind: unknown) => (kind === "P4HL" ? "4H low" : "PDL");
 const STATE_TONE: Record<string, string> = { WAITING_FOR_RECOVERY: "warning", BREAKDOWN_DETECTED: "warning", CONFIRMED: "gain", ENTRY_PENDING: "gain", POSITION_OPEN: "gain", TARGET_HIT: "gain", STOPLOSS_HIT: "loss", INVALIDATED: "loss", EXPIRED: "", EXCLUDED: "" };
@@ -72,13 +75,14 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
   useEffect(() => { if (data && !draft) setDraft(data.config); }, [data, draft]);
 
   const auto = data?.autoTrader;
+  const scaleText = (underlying: string) => { const scale = scaleOf(data?.config, underlying); return `+${scale.t1Points} / +${scale.t2Points}, trail ${scale.trailPoints}`; };
   const autoOn = (underlying: string) => Boolean(auto?.enabled && auto.strategy === "PDL_BF" && auto.indices.includes(underlying));
   const toggle = useCallback(async (underlying: string, enabled: boolean) => {
     setBusy(true);
     try {
       const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "AUTO_TRADER", underlying, enabled, strategy: "PDL_BF" }) });
       const body = await response.json();
-      setMessage(response.ok ? (enabled ? `Auto-execute ON for ${underlying}: the server scans after every 1-minute close and places a confirmed PDL-BF setup on the Smart Scalper (paper) at the next 5-minute candle, one trade at a time.` : `Auto-execute off for ${underlying}.`) : String(body.error ?? "Update failed"));
+      setMessage(response.ok ? (enabled ? "Auto-execute ON (NIFTY, BANKNIFTY, SENSEX, as the PDL-BF index list allows): after every 1-minute close the server places trade 2 (3 lots) on a 1-minute close back above the level and trade 1 (1 lot) on the 5-minute close, on the best strike, through the Smart Scalper (paper)." : "Auto-execute off for PDL-BF.") : String(body.error ?? "Update failed"));
       await load();
     } finally { setBusy(false); }
   }, [load]);
@@ -112,14 +116,13 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
         <div>
           {embedded ? null : <><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 5-MINUTE · PDL 1:{String(data?.config?.riskReward ?? 2)} · 4H 1:{String(data?.config?.fourHourRiskReward ?? 1.5)}</span>
           <h2>PDL-BF · Previous Day Low Breakdown Failure</h2></>}
-          <p className="mi-note">Each option contract&apos;s own lows: the previous-day low (PDL, target 1:{String(data?.config?.riskReward ?? 2)}){data?.config?.fourHourEnabled === false ? "" : <> and the previous 4-hour candle&apos;s low (4H candles 09:15-13:15 and 13:15-15:30, target 1:{String(data?.config?.fourHourRiskReward ?? 1.5)})</>}. Breach below the level → wait (no entry) → a completed 5m candle closes strictly above it → BUY on the next candle via the Smart Scalper · SL = confirmation candle low · target = entry + R:R × risk from the actual fill. Entries {data?.entryWindow ?? "--"}; square-off 15:30.</p>
+          <p className="mi-note">Each option contract&apos;s own lows: the previous-day low (PDL, target 1:{String(data?.config?.riskReward ?? 2)}){data?.config?.fourHourEnabled === false ? "" : <> and the previous 4-hour candle&apos;s low (4H candles 09:15-13:15 and 13:15-15:30, target 1:{String(data?.config?.fourHourRiskReward ?? 1.5)})</>}. Breach below the level → wait (no entry) → BUY on the next candle via the Smart Scalper, SL = the confirmation candle&apos;s low. <b>Two trades on one strike:</b> trade 1 = {String(data?.config?.trade1Lots ?? 1)} lot on a 5m close back above the level (R:R target); {data?.config?.trade2Enabled === false ? "trade 2 is off" : <>trade 2 = {String(data?.config?.trade2Lots ?? 3)} lots on a 1m close back above it: 1 lot at +T1 points (stop → breakeven), 1 lot at +T2 points or breakeven, the last lot trailed, never below breakeven (NIFTY {scaleText("NIFTY")}, SENSEX {scaleText("SENSEX")}, BANKNIFTY {scaleText("BANKNIFTY")})</>}. Strike = the confirmed one with the best delta / gamma / theta, one per index; {data?.config?.indexMode === "ALL" ? "every index trades" : "only the index that confirms first trades until its trades exit"}. Entries {data?.entryWindow ?? "--"}; square-off 15:30.</p>
+          {data?.strikeSelection && Object.keys(data.strikeSelection).length ? <p className="mi-note">Strike choice: {Object.entries(data.strikeSelection).map(([underlying, text]) => `${underlying}: ${text}`).join(" · ")}</p> : null}
         </div>
         <div className="pdl-bf-auto">
-          {INDICES.map((underlying) => (
-            <label key={underlying} className="exec-auto-switch" title={auto?.lastByIndex?.[underlying]?.text ?? ""}>
-              <input type="checkbox" disabled={busy} checked={autoOn(underlying)} onChange={(event) => void toggle(underlying, event.target.checked)} /><span /> <b>{underlying}</b>
-            </label>
-          ))}
+          <label className="exec-auto-switch" title="One switch for NIFTY, BANKNIFTY and SENSEX; Settings → Indices and Index mode choose which trade">
+            <input type="checkbox" disabled={busy} checked={INDICES.some(autoOn)} onChange={(event) => void toggle(index, event.target.checked)} /><span /> <b>Auto-execute</b>
+          </label>
           <small className="mi-note">{auto?.enabled && auto.strategy !== "PDL_BF" ? `The auto-trader is running ${auto.strategy} on ${auto.indices.join(", ")}; switching an index on here moves it to PDL-BF.` : auto?.openTrade ? `Open: ${auto.openTrade.label} · SL ₹${n(auto.openTrade.stop)} · T ₹${n(auto.openTrade.target)}` : INDICES.filter(autoOn).map((underlying) => `${underlying}: ${auto?.lastByIndex?.[underlying]?.text ?? "watching"}`).join(" · ") || "Auto-execute is off: setups are scanned and shown, not placed."}</small>
         </div>
       </header>
@@ -147,7 +150,16 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
           <label title="Target = entry + this × risk, for previous-4H-low setups">4H target R:R<input type="number" step={0.25} value={String(draft.fourHourRiskReward ?? 1.5)} onChange={(event) => setDraft({ ...draft, fourHourRiskReward: event.target.value === "" ? "" : Number(event.target.value) })} /></label>
           <label title="Disabled by default: one setup per contract per day">Re-entry<select value={draft.reEntry ? "1" : "0"} onChange={(event) => setDraft({ ...draft, reEntry: event.target.value === "1" })}><option value="0">Disabled</option><option value="1">Enabled</option></select></label>
           <label title="A candle that dips below PDL and closes back above it confirms itself (the breach came first, intrabar)">Same-candle sweep<select value={draft.allowSameCandleConfirmation ? "1" : "0"} onChange={(event) => setDraft({ ...draft, allowSameCandleConfirmation: event.target.value === "1" })}><option value="1">Confirms</option><option value="0">Needs a later candle</option></select></label>
-          <label title="Indices scanned on this page while auto-execute is off">Scan<select value={draft.underlyings.join("+")} onChange={(event) => setDraft({ ...draft, underlyings: event.target.value.split("+") })}>{["NIFTY", "BANKNIFTY", "SENSEX", "NIFTY+BANKNIFTY", "NIFTY+BANKNIFTY+SENSEX"].map((item) => <option key={item} value={item}>{item.replaceAll("+", ", ")}</option>)}</select></label>
+          <label title="FIRST_CONFIRMED: the index whose setup confirms first trades, the others wait until its trades exit. ALL: every index at the same time, one strike each">Index mode<select value={String(draft.indexMode ?? "FIRST_CONFIRMED")} onChange={(event) => setDraft({ ...draft, indexMode: event.target.value })}><option value="FIRST_CONFIRMED">First to confirm</option><option value="ALL">All indices together</option></select></label>
+          <label title="Trade 1: lots on the 5-minute confirmation">Trade 1 lots (5m)<input type="number" step={1} min={1} value={String(draft.trade1Lots ?? 1)} onChange={(event) => setDraft({ ...draft, trade1Lots: Number(event.target.value) })} /></label>
+          <label title="Trade 2: lots on the 1-minute confirmation (scale-out)">Trade 2 (1m)<select value={draft.trade2Enabled === false ? "0" : "1"} onChange={(event) => setDraft({ ...draft, trade2Enabled: event.target.value === "1" })}><option value="1">On</option><option value="0">Off</option></select></label>
+          <label title="Trade 2 lots: 1 at T1, 1 at T2, the rest trailed">Trade 2 lots<input type="number" step={1} min={1} value={String(draft.trade2Lots ?? 3)} onChange={(event) => setDraft({ ...draft, trade2Lots: Number(event.target.value) })} /></label>
+          {INDICES.map((underlying) => (["t1Points", "t2Points", "trailPoints"] as const).map((key) => (
+            <label key={`${underlying}-${key}`} title={key === "t1Points" ? "Trade 2: book 1 lot this many premium points above the fill, then the stop goes to breakeven" : key === "t2Points" ? "Trade 2: book the second lot this many points above the fill (or it exits at breakeven)" : "Trade 2: the last lot trails this many points under its best premium, never below breakeven"}>{underlying} {key === "t1Points" ? "T1 pts" : key === "t2Points" ? "T2 pts" : "trail pts"}<input type="number" step={1} value={String(scaleOf(draft, underlying)[key])} onChange={(event) => setDraft({ ...draft, scaleOut: { ...(draft.scaleOut as Record<string, ScaleOut> ?? {}), [underlying]: { ...scaleOf(draft, underlying), [key]: Number(event.target.value) } } })} /></label>
+          )))}
+          <label title="Strike selection: |delta| a confirmed strike must have">Min |delta|<input type="number" step={0.05} value={String(draft.minDelta ?? 0.3)} onChange={(event) => setDraft({ ...draft, minDelta: Number(event.target.value) })} /></label>
+          <label title="Strike selection: |delta| a confirmed strike must have">Max |delta|<input type="number" step={0.05} value={String(draft.maxDelta ?? 0.7)} onChange={(event) => setDraft({ ...draft, maxDelta: Number(event.target.value) })} /></label>
+          <label title="Indices PDL-BF scans and trades">Indices<select value={draft.underlyings.join("+")} onChange={(event) => setDraft({ ...draft, underlyings: event.target.value.split("+") })}>{["NIFTY", "BANKNIFTY", "SENSEX", "NIFTY+BANKNIFTY", "NIFTY+BANKNIFTY+SENSEX"].map((item) => <option key={item} value={item}>{item.replaceAll("+", ", ")}</option>)}</select></label>
           <button type="button" disabled={busy} onClick={() => void saveConfig()}>Save settings</button>
         </div>
       ) : null}
@@ -192,7 +204,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
             <span>Max drawdown <b className="loss">₹{n(perf.maxDrawdown)}</b> <small>{perf.maxConsecutiveLosses} losses in a row max</small></span>
             <span>Avg holding <b>{n(perf.averageHoldingMinutes, 1)} min</b></span>
           </div>
-          {[["PDL vs 4H low", perf.byLevel ?? {}], ["CE vs PE", perf.byOptionType], ["By weekday", perf.byWeekday], ["By expiry", perf.byExpiry]].map(([label, groups]) => (
+          {[["Trade 1 (5m) vs trade 2 (1m)", perf.byTrade ?? {}], ["PDL vs 4H low", perf.byLevel ?? {}], ["CE vs PE", perf.byOptionType], ["By weekday", perf.byWeekday], ["By expiry", perf.byExpiry]].map(([label, groups]) => (
             <p key={String(label)} className="mi-note"><b>{String(label)}:</b> {Object.entries(groups as Record<string, Group>).map(([key, group]) => `${key} ${group.trades} trades, ${group.winRate}% win, ₹${n(group.netPnl)}`).join(" · ") || "no closed trades yet"}</p>
           ))}
         </div>
@@ -204,7 +216,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
           <div className="mi-table-wrap"><table className="pdl-bf-table"><thead><tr><th>Date</th><th>Contract</th><th>Level</th><th>Breakdown</th><th>Confirm O/H/L/C</th><th>Entry</th><th>Qty</th><th>SL</th><th>Target</th><th>Exit</th><th>Reason</th><th>High / low</th><th>Gross</th><th>Charges</th><th>Net</th><th>R</th><th>Hold</th></tr></thead>
             <tbody>{(data?.journal ?? []).map((row) => (
               <tr key={row.tradeId}>
-                <td>{String(row.tradingDate ?? "")}</td><td>{row.symbol}</td><td>{LEVEL_LABEL(row.levelKind)} {n(row.referenceLevel ?? row.previousDayLow)}</td>
+                <td>{String(row.tradingDate ?? "")}</td><td>{row.symbol} <small>{row.tradeType === "1M" ? "trade 2 · 1m" : "trade 1 · 5m"}</small></td><td>{LEVEL_LABEL(row.levelKind)} {n(row.referenceLevel ?? row.previousDayLow)}</td>
                 <td>{ist(row.breakdownTime)} @ {n(row.breakdownPrice)} <small>low {n(row.lowestAfterBreakdown)}</small></td>
                 <td>{ist(row.confirmationTime)} · {n(row.confirmationOpen)}/{n(row.confirmationHigh)}/{n(row.confirmationLow)}/{n(row.confirmationClose)}</td>
                 <td>{ist(row.entryTime)} @ ₹{n(row.entryPrice)} <small>sig {n(row.entryReferencePrice)}</small></td><td>{n(row.quantity, 0)}</td>

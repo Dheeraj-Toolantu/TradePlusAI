@@ -120,6 +120,7 @@ export async function vwapAutoTraderTick() {
       record({ index: open.underlying, status: "IN_TRADE", text: `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL` });
       return { skipped: "in-trade" as const };
     }
+    let placedIndex: string | null = null;
     for (const index of tradable) {
       const result = await deps().place({ underlying: index, riskReward: config.riskReward, settings: config.settings, strategy: config.strategy }).catch((error: unknown) => ({ status: 0, body: { error: error instanceof Error ? error.message : "request failed" } as Record<string, unknown> }));
       const body = result.body;
@@ -127,6 +128,9 @@ export async function vwapAutoTraderTick() {
         state.lastPlacedAt = new Date(deps().now()).toISOString();
         state.openTrade = (body.position as PositionView | undefined) ?? null;
         record({ index, status: "PLACED", text: String(body.summary ?? "Placed on the Smart Scalper") });
+        // PDL-BF runs one strike per index side by side (or only the first-confirmed index; its runner
+        // decides): the other indices are still scanned this minute.
+        if (config.strategy === "PDL_BF") { placedIndex ??= index; continue; }
         return { placed: index };
       }
       const reasons = Array.isArray(body.reasons) ? (body.reasons as unknown[]).slice(0, 4).join(", ") : "";
@@ -137,7 +141,7 @@ export async function vwapAutoTraderTick() {
       else if (error.startsWith("V5 no-trade gate")) record({ index, status: "WAITING", text: `${name}: waiting for a confirmed setup${body.strategyReason && config.strategy === "NIFTY_SNIPER" ? ` (${String(body.strategyReason).slice(0, 160)})` : reasons ? `: ${reasons}` : ""}` });
       else record({ index, status: "BLOCKED", text: `${error}${reasons ? ` (${reasons})` : ""}` });
     }
-    return { placed: null };
+    return { placed: placedIndex };
   } finally {
     state.busy = false;
   }
@@ -173,7 +177,9 @@ export async function setVwapAutoTrader(input: { index: string; enabled: boolean
   if (input.enabled && !STRATEGY_INDICES[strategy].has(index)) throw new Error(`${AUTO_STRATEGY_NAMES[strategy]} trades ${[...STRATEGY_INDICES[strategy]].join(", ")} only.`);
   const switched = strategy !== state.config.strategy;
   const current = state.config.indices.filter((item) => STRATEGY_INDICES[strategy].has(item));
-  const indices = input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
+  // PDL-BF: one switch for NIFTY, BANKNIFTY and SENSEX together (its own settings choose the indices
+  // and whether only the first-confirmed one trades).
+  const indices = strategy === "PDL_BF" ? (input.enabled ? [...STRATEGY_INDICES.PDL_BF] : []) : input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
   state.config = sanitize({ ...state.config, strategy, indices, enabled: indices.length > 0, riskReward: (input.riskReward ?? state.config.riskReward) as AutoTraderConfig["riskReward"], settings: input.settings ?? state.config.settings, updatedAt: new Date(deps().now()).toISOString() });
   const name = AUTO_STRATEGY_NAMES[strategy];
   record({ index, status: input.enabled ? "WAITING" : "BLOCKED", text: input.enabled ? `Auto-execution on: a confirmed ${name} setup on ${index} is placed on the Smart Scalper${switched ? ` (strategy switched to ${name})` : ""}` : `Auto-execution off for ${index}` });

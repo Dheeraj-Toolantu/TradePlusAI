@@ -16,6 +16,15 @@
  * 13:15 the previous 4H candle is the previous session's 13:15-15:30 candle, and from 13:15 it is
  * today's 09:15-13:15 candle. Each level is its own setup (own id, own R:R); both go to the scalper.
  *
+ * TWO TRADES per confirmed level, on the same strike:
+ *   trade 1 (5m)  -> 1 lot (trade1Lots) on the 5-minute confirmation above; fixed stop / R:R target.
+ *   trade 2 (1m)  -> 3 lots (trade2Lots) when a 1-MINUTE candle closes back above the level; stop = that
+ *                    candle's low; scale-out in premium points per index: T1 lot at +t1 (stop to breakeven),
+ *                    T2 lot at +t2 (or breakeven), the last lot trailed, never below breakeven.
+ * The 1-minute setups replay the same state machine on 1-minute candles (setup ids carry "1M").
+ * One strike per index (the best by delta / gamma / theta, strikeScore), and either every index or only
+ * the one that confirms first (indexMode).
+ *
  * The evaluation replays today's completed candles from scratch on every call, so a restart rebuilds
  * exactly the same setup state from market data (nothing has to be remembered between calls except
  * which setups were traded).
@@ -84,20 +93,34 @@ export type PdlBfConfig = {
   ranking: PdlBfRanking;
   /** Backtest: slippage per side, percent of price. */
   slippagePct: number;
+  /** Trade 1 (5-minute confirmation): lots. */
+  trade1Lots: number;
+  /** Trade 2 (1-minute confirmation, same strike): on / off and lots. */
+  trade2Enabled: boolean;
+  trade2Lots: number;
+  /** Trade 2 scale-out per index, in premium points from the fill: T1 (1 lot), T2 (1 lot), the trail gap for the last lot. */
+  scaleOut: Record<"NIFTY" | "BANKNIFTY" | "SENSEX", ScaleOut>;
+  /** FIRST_CONFIRMED: the index whose setup confirms first trades, the others wait until its trades exit. ALL: every index, one strike each. */
+  indexMode: "FIRST_CONFIRMED" | "ALL";
+  /** Strike selection: |delta| band a strike must sit in (when the chain has Greeks). */
+  minDelta: number;
+  maxDelta: number;
 };
+export type ScaleOut = { t1Points: number; t2Points: number; trailPoints: number };
 
 export const DEFAULT_PDL_BF_CONFIG: PdlBfConfig = {
   timeframeMinutes: 5,
   riskReward: 2,
   fourHourEnabled: true,
   fourHourRiskReward: 1.5,
-  maxTradesPerDay: 3,
+  // Two trades per setup (5m + 1m), up to three indices.
+  maxTradesPerDay: 6,
   reEntry: false,
   maxSetupsPerContract: 2,
   maxRiskPerTrade: 1500,
   maxDailyLoss: 4000,
   maxLots: 5,
-  underlyings: ["NIFTY"],
+  underlyings: ["NIFTY", "BANKNIFTY", "SENSEX"],
   optionTypes: ["CE", "PE"],
   strikesAroundAtm: 3,
   minPremium: 20,
@@ -118,6 +141,17 @@ export const DEFAULT_PDL_BF_CONFIG: PdlBfConfig = {
   maxQuoteAgeSeconds: 90,
   ranking: "RELATIVE_VOLUME",
   slippagePct: 0.3,
+  trade1Lots: 1,
+  trade2Enabled: true,
+  trade2Lots: 3,
+  scaleOut: {
+    NIFTY: { t1Points: 15, t2Points: 25, trailPoints: 15 },
+    SENSEX: { t1Points: 20, t2Points: 40, trailPoints: 20 },
+    BANKNIFTY: { t1Points: 20, t2Points: 40, trailPoints: 20 },
+  },
+  indexMode: "FIRST_CONFIRMED",
+  minDelta: 0.3,
+  maxDelta: 0.7,
 };
 
 const RANKINGS: PdlBfRanking[] = ["VOLUME", "RELATIVE_VOLUME", "SPREAD", "RECOVERY_STRENGTH", "BREAKDOWN_DEPTH", "RECOVERY_SPEED", "OPEN_INTEREST"];
@@ -174,6 +208,18 @@ export function pdlBfConfig(input: Partial<Record<keyof PdlBfConfig, unknown>> =
     maxQuoteAgeSeconds: clampNum(raw.maxQuoteAgeSeconds, 5, 3600, d.maxQuoteAgeSeconds),
     ranking: RANKINGS.includes(raw.ranking as PdlBfRanking) ? (raw.ranking as PdlBfRanking) : d.ranking,
     slippagePct: clampNum(raw.slippagePct, 0, 10, d.slippagePct),
+    trade1Lots: Math.floor(clampNum(raw.trade1Lots, 1, 50, d.trade1Lots)),
+    trade2Enabled: bool(raw.trade2Enabled, d.trade2Enabled),
+    trade2Lots: Math.floor(clampNum(raw.trade2Lots, 1, 50, d.trade2Lots)),
+    scaleOut: Object.fromEntries((["NIFTY", "BANKNIFTY", "SENSEX"] as const).map((index) => {
+      const saved = (raw.scaleOut && typeof raw.scaleOut === "object" ? (raw.scaleOut as Record<string, Partial<ScaleOut>>)[index] : undefined) ?? {};
+      const fallback = d.scaleOut[index];
+      const t1Points = clampNum(saved.t1Points, 0.5, 1000, fallback.t1Points);
+      return [index, { t1Points, t2Points: Math.max(t1Points, clampNum(saved.t2Points, 0.5, 1000, fallback.t2Points)), trailPoints: clampNum(saved.trailPoints, 0.5, 1000, fallback.trailPoints) }];
+    })) as PdlBfConfig["scaleOut"],
+    indexMode: raw.indexMode === "ALL" ? "ALL" : raw.indexMode === "FIRST_CONFIRMED" ? "FIRST_CONFIRMED" : d.indexMode,
+    minDelta: clampNum(raw.minDelta, 0, 1, d.minDelta),
+    maxDelta: Math.max(clampNum(raw.minDelta, 0, 1, d.minDelta), clampNum(raw.maxDelta, 0, 1, d.maxDelta)),
   };
 }
 
@@ -361,14 +407,16 @@ export type EvaluateInput = {
   trades?: Record<string, TradeStatus>;
   /** The level to trade around; the previous day low when omitted. */
   reference?: ReferenceLevel;
+  /** Appended to the setup-id prefix, e.g. "1M" for the 1-minute trade (PDLBF1M:...), so both trades have their own ids. */
+  idSuffix?: string;
 };
 
 const tickDown = (value: number, tick: number) => round2(Math.floor(value / tick + 1e-9) * tick);
 
 const ID_PREFIX: Record<LevelKind, string> = { PDL: "PDLBF", P4HL: "P4HBF" };
-function blankSetup(contract: PdlBfContractInfo, levels: PreviousDayLevels, reference: ReferenceLevel, cycle: number): PdlBfSetup {
+function blankSetup(contract: PdlBfContractInfo, levels: PreviousDayLevels, reference: ReferenceLevel, cycle: number, suffix = ""): PdlBfSetup {
   return {
-    setupId: `${ID_PREFIX[reference.kind]}:${contract.symbol}:${levels.tradingDate}:${reference.kind === "PDL" ? "" : `${istTimeLabel(Math.max(reference.from, 0)).replace(":", "")}-`}${cycle}`,
+    setupId: `${ID_PREFIX[reference.kind]}${suffix}:${contract.symbol}:${levels.tradingDate}:${reference.kind === "PDL" ? "" : `${istTimeLabel(Math.max(reference.from, 0)).replace(":", "")}-`}${cycle}`,
     contract, levels, reference, state: "SCANNING",
     breakdownTime: null, breakdownPrice: null, breakdownSource: null, lowestAfterBreakdown: null, breakdownDepth: null, breakdownDepthPct: null,
     confirmation: null, recovery: null, recoveryCandles: null, stopLoss: null, entryWindowStart: null, entryWindowEnd: null, invalidationReason: null, events: [],
@@ -397,7 +445,8 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
   const reference = input.reference ?? pdlReference(levels, config);
   const pdl = reference.level;
   const name = LEVEL_NAMES[reference.kind];
-  const prefix = ID_PREFIX[reference.kind];
+  const suffix = input.idSuffix ?? "";
+  const prefix = `${ID_PREFIX[reference.kind]}${suffix}`;
   const intervalMs = config.timeframeMinutes * 60_000;
   const today = levels.tradingDate;
   // A 4H level is watched from the start of its own 4H window.
@@ -406,7 +455,7 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
   const completed = candles.filter((candle) => candle.time + intervalMs <= now);
   const setups: PdlBfSetup[] = [];
   let cycle = 1;
-  let setup = blankSetup(contract, levels, reference, cycle);
+  let setup = blankSetup(contract, levels, reference, cycle, suffix);
   setups.push(setup);
   note(setup, completed[0]?.time ?? Math.max(now, Number.isFinite(reference.from) ? reference.from : now), "SCANNING", reference.kind === "PDL" ? `PDL ₹${pdl} from ${levels.previousSessionDate} (${levels.candles} candles); monitoring` : `4H low ₹${pdl} (${reference.source}); monitoring until ${istTimeLabel(reference.until)}, target 1:${reference.riskReward}`);
   const maxSetups = config.reEntry ? config.maxSetupsPerContract : 1;
@@ -417,7 +466,7 @@ export function evaluateContract(input: EvaluateInput): PdlBfSetup[] {
     // Re-entry: a fresh cycle may start after a candle closes back above PDL.
     if (!config.reEntry || setups.length >= maxSetups) return false;
     cycle += 1;
-    setup = blankSetup(contract, levels, reference, cycle);
+    setup = blankSetup(contract, levels, reference, cycle, suffix);
     setups.push(setup);
     note(setup, at, "SCANNING", `Re-entry enabled: new setup cycle ${cycle}`);
     return true;
@@ -595,7 +644,11 @@ export function optionCharges(entry: number, exit: number, quantity: number, exc
  * FR-05 .. FR-08 on the entry candle, with the live quote. Every check is reported so a skipped
  * trade says exactly why. The scalper re-prices on the actual fill afterwards (FR-07).
  */
-export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: number, config: PdlBfConfig, limits: { tradesToday: number; realizedToday: number; availableFunds: number }): EntryDecision {
+/**
+ * `trade`: fixed lots (trade 1: 1 lot, trade 2: 3 lots) instead of sizing from the ₹ risk budget, and for
+ * trade 2 a target `pointTarget` premium points above the entry (its T2) instead of the R:R target.
+ */
+export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: number, config: PdlBfConfig, limits: { tradesToday: number; realizedToday: number; availableFunds: number }, trade: { lots?: number; pointTarget?: number } = {}): EntryDecision {
   const checks: EntryCheck[] = [];
   const add = (label: string, passed: boolean) => { checks.push({ label, passed }); return passed; };
   const fail = (reason: string) => ({ ok: false as const, reason, checks });
@@ -624,24 +677,24 @@ export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: 
   if (!add(`Entry gap ${entryGapPct}% ≤ ${config.maxEntryGapPct}% above the confirmation close ₹${confirmClose}`, entryGapPct <= config.maxEntryGapPct)) return fail("ENTRY_GAP_TOO_LARGE");
   if (!add(`Entry ₹${entry} > stop-loss ₹${stop}`, entry > stop)) return fail("ENTRY_NOT_ABOVE_STOP");
   const riskPerUnit = round2(entry - stop);
-  const target = round2(Math.ceil((entry + riskPerUnit * riskReward) / tick - 1e-9) * tick);
+  const target = round2(Math.ceil((entry + (trade.pointTarget ?? riskPerUnit * riskReward)) / tick - 1e-9) * tick);
   const lot = setup.contract.lotSize;
   if (!add("Lot size known", lot > 0)) return fail("NO_LOT_SIZE");
   // FR-08: quantity from the ₹ risk budget, rounded down to whole lots, capped by max lots and freeze qty.
   const rawQuantity = Math.floor(config.maxRiskPerTrade / riskPerUnit);
-  let lots = Math.min(Math.floor(rawQuantity / lot), config.maxLots);
+  let lots = trade.lots ? (riskPerUnit * lot <= config.maxRiskPerTrade ? trade.lots : 0) : Math.min(Math.floor(rawQuantity / lot), config.maxLots);
   if (setup.contract.freezeQuantity && setup.contract.freezeQuantity > 0) lots = Math.min(lots, Math.floor(setup.contract.freezeQuantity / lot));
   if (!add(`One lot risks ₹${round2(riskPerUnit * lot)} ≤ max risk ₹${config.maxRiskPerTrade}`, lots >= 1)) return fail("RISK_EXCEEDS_LIMIT");
   // Funds: the premium outlay must fit the available funds; size down if needed.
   const affordable = Math.floor(limits.availableFunds / (entry * lot));
   lots = Math.min(lots, affordable);
-  if (!add(`Funds ₹${Math.round(limits.availableFunds)} cover the premium`, lots >= 1)) return fail("INSUFFICIENT_FUNDS");
+  if (!add(`Funds ₹${Math.round(limits.availableFunds)} cover the premium`, lots >= 1 && (!trade.lots || lots === trade.lots))) return fail("INSUFFICIENT_FUNDS");
   const quantity = lots * lot;
   return {
     ok: true,
     checks,
     plan: {
-      setupId: setup.setupId, entryReference: entry, stopLoss: stop, target, riskPerUnit, riskReward, lots, quantity,
+      setupId: setup.setupId, entryReference: entry, stopLoss: stop, target, riskPerUnit, riskReward: trade.pointTarget ? round2((target - entry) / riskPerUnit) : riskReward, lots, quantity,
       plannedRisk: round2(riskPerUnit * quantity), entryGapPct,
       maxEntry: round2(Math.floor(confirmClose * (1 + config.maxEntryGapPct / 100) / tick + 1e-9) * tick),
     },
@@ -674,4 +727,51 @@ export function selectStrikes<T extends { strike: number; optionType: "CE" | "PE
   const atmIndex = strikes.reduce((best, strike, index) => (Math.abs(strike - spot) < Math.abs(strikes[best] - spot) ? index : best), 0);
   const keep = new Set(strikes.slice(Math.max(0, atmIndex - config.strikesAroundAtm), atmIndex + config.strikesAroundAtm + 1));
   return contracts.filter((item) => keep.has(item.strike) && config.optionTypes.includes(item.optionType));
+}
+
+// ---- strike selection: delta, gamma, theta -----------------------------------------------------
+export type StrikeCandidate = { symbol: string; optionType: "CE" | "PE"; strike: number; premium: number; delta: number; gamma?: number; theta: number; iv: number; expiry: string };
+export type StrikeScore = { symbol: string; score: number; eligible: boolean; delta: number; gamma: number; thetaPct: number; movePoints: number; note: string };
+
+/** Black-Scholes gamma (per 1 point of the index), for chains that do not send gamma. */
+export function bsGamma(spot: number, strike: number, ivPct: number, daysToExpiry: number) {
+  const sigma = (ivPct > 0 ? ivPct : 15) / 100;
+  const t = Math.max(daysToExpiry, 0.25) / 365;
+  if (!(spot > 0) || !(strike > 0)) return 0;
+  const d1 = (Math.log(spot / strike) + 0.5 * sigma * sigma * t) / (sigma * Math.sqrt(t));
+  return Math.exp(-0.5 * d1 * d1) / Math.sqrt(2 * Math.PI) / (spot * sigma * Math.sqrt(t));
+}
+
+/**
+ * Scores the strikes that confirmed so the one that can move best is traded (0-100, higher is better):
+ *   35% delta fit   |delta| near 0.5 (0 at 0.25 / 0.75): the premium follows the index, with room to accelerate;
+ *   25% gamma       the delta grows as the index moves (relative to the best candidate);
+ *   25% move        premium POINTS for a 0.5% index move (delta + gamma), relative to the best; the
+ *                   scale-out targets are in points;
+ *   15% theta       time decay per day as a share of the premium (0 at 25%/day).
+ * A strike outside the |delta| band [minDelta, maxDelta] is not eligible (when the chain has deltas).
+ */
+export function scoreStrikes(candidates: StrikeCandidate[], spot: number, today: string, config: Pick<PdlBfConfig, "minDelta" | "maxDelta">): StrikeScore[] {
+  const rows = candidates.map((c) => {
+    const days = c.expiry ? Math.max(0, (Date.parse(`${c.expiry}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000) : 3;
+    const itm = c.optionType === "CE" ? spot - c.strike : c.strike - spot;
+    const known = Math.abs(c.delta) > 0.01;
+    const delta = known ? Math.abs(c.delta) : Math.min(0.95, Math.max(0.05, 0.5 + itm / Math.max(spot * 0.02, 1)));
+    const gamma = c.gamma && c.gamma > 0 ? c.gamma : bsGamma(spot, c.strike, c.iv, days);
+    const step = spot * 0.005;
+    const movePoints = delta * step + 0.5 * gamma * step * step;
+    const thetaPct = c.premium > 0 ? Math.abs(c.theta) / c.premium : 1;
+    return { c, delta, gamma, movePoints, thetaPct, eligible: !known || (delta >= config.minDelta && delta <= config.maxDelta) };
+  });
+  const maxGamma = Math.max(...rows.map((row) => row.gamma), 1e-12);
+  const maxMove = Math.max(...rows.map((row) => row.movePoints), 1e-12);
+  return rows.map((row) => {
+    const deltaFit = Math.max(0, 1 - Math.abs(row.delta - 0.5) / 0.25);
+    const thetaScore = 1 - Math.min(1, row.thetaPct / 0.25);
+    const score = round2(100 * (0.35 * deltaFit + 0.25 * (row.gamma / maxGamma) + 0.25 * (row.movePoints / maxMove) + 0.15 * thetaScore));
+    return {
+      symbol: row.c.symbol, score, eligible: row.eligible, delta: round2(row.delta), gamma: Math.round(row.gamma * 1e6) / 1e6, thetaPct: round2(row.thetaPct * 100), movePoints: round2(row.movePoints),
+      note: `Δ ${round2(row.delta)} · Γ ${(row.gamma * 1e4).toFixed(2)}e-4 · θ ${round2(row.thetaPct * 100)}%/day · ~${round2(row.movePoints)} pts per 0.5% index move · score ${score}${row.eligible ? "" : ` (outside Δ ${config.minDelta}-${config.maxDelta})`}`,
+    };
+  }).sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.score - a.score || a.symbol.localeCompare(b.symbol));
 }

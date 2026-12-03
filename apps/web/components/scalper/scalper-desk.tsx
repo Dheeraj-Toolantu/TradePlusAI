@@ -502,7 +502,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
           <select aria-label="Engine strategy" className="scalper-strategy" value={pdlMode ? "PDL_BF" : engineStrategy} onChange={(event) => {
             if (event.target.value === "PDL_BF") {
               pdlBf?.onSelect();
-              setNotice("PDL-BF: the server scans every 1-minute close and places a confirmed previous-day-low (1:2) or previous-4H-low (1:1.5) breakdown failure here. Trade: Automatic turns its auto-execute on for this index.");
+              setNotice("PDL-BF: after every 1-minute close the server places, on the best strike, trade 2 (3 lots, 1-minute close back above the previous-day / 4H low, scaled out) and trade 1 (1 lot, 5-minute close, R:R target) here. Trade: Automatic turns its auto-execute on for NIFTY, BANKNIFTY and SENSEX.");
               return;
             }
             const next = event.target.value as EngineStrategy;
@@ -589,7 +589,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
             <span className="scalper-read">previous-day low 1:2 · previous 4H low 1:1.5 · SL = confirmation candle low · placed here by the server</span>
             {!pdlIndex ? <p className="scalper-auto-status">PDL-BF trades NIFTY, BANKNIFTY and SENSEX options. <button type="button" className="scalper-link" onClick={() => onSymbolChange("NIFTY")}>Switch to NIFTY</button></p> : null}
             {pdlAutomatic && pdlBf?.auto?.status ? <p className="scalper-auto-status">⚡ {pdlBf.auto.status}</p> : null}
-            <p>{pdlAutomatic ? `Automatic: every confirmed PDL-BF setup on ${symbol} is placed on this Scalper by the server (paper), also with this page closed, one trade at a time; it exits only at its stop, target or the 15:30 square-off.` : `Manual: PDL-BF setups on ${symbol} are scanned and shown in the PDL-BF desk above but not placed. Choose Trade: Automatic to have the server place them here.`}</p>
+            <p>{pdlAutomatic ? `Automatic: the server places PDL-BF on this Scalper (paper), also with this page closed: trade 2 (3 lots) on a 1-minute close back above the level, booked 1 lot at T1 (stop → breakeven), 1 lot at T2 or breakeven, the last lot trailed; trade 1 (1 lot) on the 5-minute close with its R:R target. One strike per index (best delta / gamma / theta); the 15:30 square-off closes what is left.` : `Manual: PDL-BF setups on ${symbol} are scanned and shown in the PDL-BF desk above but not placed. Choose Trade: Automatic to have the server place them here.`}</p>
           </div>
         ) : vwapMode ? (
           <div className={`scalper-engine ${vwapScalp?.confirmed ? "scalper-engine-live" : ""}`}>

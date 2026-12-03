@@ -77,6 +77,8 @@ export type OrderRecord = {
   moneyTrail?: { stopLoss: number; trigger: number; firstStop: number; step: number; target: number };
   /** The trade's own hard max-loss exit (₹), when the trader chose the lots. */
   maxLoss?: number;
+  /** PDL-BF 1-minute trade's scale-out: T1 lot, T2 lot (or breakeven), the last lot trailed (never below breakeven). */
+  ladder?: { t1: { price: number; quantity: number; done: boolean }; t2: { price: number; quantity: number; done: boolean }; breakeven: number; trailGap: number };
   charges?: number;
   exitError?: string;
   reconcileWarning?: string;

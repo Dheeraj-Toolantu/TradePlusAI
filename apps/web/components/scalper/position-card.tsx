@@ -14,7 +14,7 @@ export const STAGE_TEXT: Record<string, string> = { INITIAL: "Initial SL", BREAK
 const EXIT_TEXT: Record<string, string> = {
   TARGET: "Target hit", SPOT_TARGET: "Index target hit", STOP_LOSS: "Stop loss hit", BREAKEVEN_STOP: "Breakeven stop", LOCKED_PROFIT_STOP: "Locked-profit stop",
   TRAILING_STOP: "Trailing stop", EMA9_LOST: "Momentum lost (9 EMA)", SPOT_LEVEL_BROKEN: "Index level broken", SCALP_TIME_STOP: "Time stop",
-  MAX_LOSS_PER_TRADE: "Max loss per trade", SQUARE_OFF_15_15: "15:15 square-off", SQUARE_OFF_15_30: "15:30 square-off", MANUAL: "Manual exit", RUNNER_STOP: "Runner stop (ran past target)", PARTIAL_1_5X: "Partial booked at 1.5x",
+  MAX_LOSS_PER_TRADE: "Max loss per trade", SQUARE_OFF_15_15: "15:15 square-off", SQUARE_OFF_15_30: "15:30 square-off", SCALE_OUT_T1: "T1 lot booked", SCALE_OUT_T2: "T2 lot booked", MANUAL: "Manual exit", RUNNER_STOP: "Runner stop (ran past target)", PARTIAL_1_5X: "Partial booked at 1.5x",
 };
 const STAGE_RANK = ["INITIAL", "BREAKEVEN", "LOCKED", "TRAILING"];
 const MODE_TEXT: Record<TrailMode, string> = { SMART: "Smart auto trail", RULE: "Strategy rule", FIXED: "Fixed distance", MONEY: "Money (₹ P&L)", OFF: "Off" };

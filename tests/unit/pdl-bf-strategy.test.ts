@@ -145,7 +145,7 @@ describe("section 13 acceptance criteria", () => {
     expect(validateEntry(setup, quote(105, at, { bid: 95 }), at, config, limits).reason).toBe("SPREAD_TOO_WIDE");
     expect(validateEntry(setup, quote(105, at, { volume: 10 }), at, pdlBfConfig({ minVolume: 1000, minPremium: 1 }), limits).reason).toBe("LOW_VOLUME");
     expect(validateEntry(setup, quote(105, at), at, pdlBfConfig({ minVolume: 0, maxRiskPerTrade: 200 }), limits).reason).toBe("RISK_EXCEEDS_LIMIT");
-    expect(validateEntry(setup, quote(105, at), at, config, { ...limits, tradesToday: 3 }).reason).toBe("MAX_TRADES_PER_DAY");
+    expect(validateEntry(setup, quote(105, at), at, config, { ...limits, tradesToday: 6 }).reason).toBe("MAX_TRADES_PER_DAY"); // two trades per setup: 6 a day by default
     expect(validateEntry(setup, quote(105, at), at, config, { ...limits, realizedToday: -4000 }).reason).toBe("MAX_DAILY_LOSS");
     expect(validateEntry(setup, quote(105, at), at, config, { ...limits, availableFunds: 1000 }).reason).toBe("INSUFFICIENT_FUNDS");
   });
@@ -310,7 +310,7 @@ describe("live runner → Smart Scalper → journal", () => {
       origin: "http://test",
       deps: {
         chain: async () => ({ spot: 24800, expiry: contract.expiry, updatedAt: Date.now() - (opts.chainAge ?? 0), contracts: [{ ...live(ltp), volume: 100_000, openInterest: 10_000, freezeQuantity: 1800 }] }),
-        candles: async () => candles,
+        candles: async (_symbol: string, timeframe?: number) => (timeframe === 1 ? [] : candles), // trade 2 (1m) has its own tests
         now: () => Date.now(),
         safety: () => ({ blocked: opts.blocked ?? null }),
         availableFunds: () => 1_000_000,
@@ -434,7 +434,7 @@ describe("previous 4H low → live runner → Smart Scalper (paper)", () => {
   function deps(candles: PdlBfCandle[], ltp: number) {
     return {
       chain: async () => ({ spot: 24800, expiry: contract.expiry, updatedAt: Date.now(), contracts: [{ ...live(ltp), volume: 100_000, openInterest: 10_000, freezeQuantity: 1800 }] }),
-      candles: async () => candles, now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
+      candles: async (_symbol: string, timeframe?: number) => (timeframe === 1 ? [] : candles), now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
     };
   }
 
@@ -536,7 +536,7 @@ describe("activated auto-execute → the Smart Scalper engine places and manages
     let premium = 123;
     runner.configurePdlBfRunner({ origin: "http://test", deps: {
       chain: async () => ({ spot: 24800, expiry: contract.expiry, updatedAt: Date.now(), contracts: [{ ...live(premium), volume: 100_000, openInterest: 10_000, freezeQuantity: 1800 }] }),
-      candles: async () => [...previousSession(), ...today(FOUR_H_BREAK_AND_RECOVER)], now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
+      candles: async (_symbol: string, timeframe?: number) => (timeframe === 1 ? [] : [...previousSession(), ...today(FOUR_H_BREAK_AND_RECOVER)]), now: () => Date.now(), safety: () => ({ blocked: null }), availableFunds: () => 1_000_000,
     } });
     await runner.setPdlBfConfig({ minVolume: 0, strikesAroundAtm: 0, optionTypes: ["CE"] });
     // The server's own wiring: the auto-trader posts PLACE_ON_SCALPER to the route on its timer.
