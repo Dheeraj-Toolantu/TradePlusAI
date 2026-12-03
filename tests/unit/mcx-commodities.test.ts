@@ -69,13 +69,13 @@ describe("Smart Scalper sessions per underlying", () => {
     expect((await book.manage({ symbol: "CRUDEOIL", spot: 5505, bars: [], contracts: [crude(121)] })).exited[0]).toMatchObject({ exitReason: "SQUARE_OFF_23_00" });
   });
 
-  it("refuses an index entry after its 15:15 square-off while a commodity is still open for entries", async () => {
+  it("refuses an index entry after its 15:30 square-off while a commodity is still open for entries", async () => {
     const now = new Date("2026-11-17T16:00:00+05:30");
     const book = new SmartScalper({ now: () => now, hydrate: false });
     const nifty = { ...crude(), symbol: "NIFTY25N2524000CE", strike: 24000, lotSize: 65 };
     const refused = await book.place("NIFTY", { ...plan(nifty), quantity: 65 }, [nifty], { setupId: "n1" });
     expect(refused).toMatchObject({ placed: false });
-    expect(refused.error).toMatch(/NIFTY are open 09:15-15:15/);
+    expect(refused.error).toMatch(/NIFTY are open 09:15-15:30/);
     expect((await book.place("CRUDEOIL", plan(crude()), [crude()], { setupId: "c2", settings: { maxLossPerTrade: 5000 } })).placed).toBe(true);
   });
 });
@@ -91,7 +91,7 @@ describe("auto-trader keeps each underlying inside its own session", () => {
     for (const index of ["NIFTY", "CRUDEOIL", "GOLD"]) await setVwapAutoTrader({ index, enabled: true, strategy: "VWAP_EMA_SCALP" });
     await vwapAutoTraderTick();
     expect(place.mock.calls.map((call) => (call as unknown as [{ underlying: string }])[0].underlying)).toEqual(["CRUDEOIL", "GOLD"]);
-    expect(vwapAutoTraderStatus().lastByIndex.NIFTY.text).toMatch(/09:15-15:15 IST/);
+    expect(vwapAutoTraderStatus().lastByIndex.NIFTY.text).toMatch(/09:15-15:30 IST/);
   });
 
   it("the NIFTY Sniper stays NIFTY only", async () => {

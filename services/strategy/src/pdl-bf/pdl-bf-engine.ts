@@ -109,8 +109,9 @@ export const DEFAULT_PDL_BF_CONFIG: PdlBfConfig = {
   minBreakdownDepthPct: 0,
   maxBreakdownDepthPct: 45,
   setupTimeoutCandles: 12,
-  entryStartMinutes: 9 * 60 + 20,
-  entryEndMinutes: 14 * 60 + 45,
+  // The whole session (the first possible entry is 09:20: the 09:15 candle must complete first).
+  entryStartMinutes: 9 * 60 + 15,
+  entryEndMinutes: 15 * 60 + 30,
   minPreviousSessionCandles: 60,
   allowSameCandleConfirmation: true,
   maxQuoteAgeSeconds: 90,
@@ -602,7 +603,7 @@ export function validateEntry(setup: PdlBfSetup, quote: EntryQuote | null, now: 
   const minutes = istMinutesOf(now);
   if (!add(`Setup confirmed by a completed candle close > ${LEVEL_NAMES[setup.reference.kind]}`, (setup.state === "ENTRY_PENDING" || setup.state === "CONFIRMED") && setup.confirmation !== null && setup.confirmation.close > pdl)) return fail("NOT_CONFIRMED");
   if (!add("Entry on the next candle (not the confirmation close)", setup.entryWindowStart !== null && setup.entryWindowEnd !== null && now >= setup.entryWindowStart && now < setup.entryWindowEnd)) return fail("OUTSIDE_ENTRY_CANDLE");
-  if (!add(`Inside the entry window ${minutesToHhmm(config.entryStartMinutes)}-${minutesToHhmm(config.entryEndMinutes)} IST`, minutes >= config.entryStartMinutes && minutes <= config.entryEndMinutes)) return fail("OUTSIDE_TRADING_WINDOW");
+  if (!add(`Inside the entry window ${minutesToHhmm(config.entryStartMinutes)}-${minutesToHhmm(config.entryEndMinutes)} IST`, minutes >= config.entryStartMinutes && minutes < config.entryEndMinutes)) return fail("OUTSIDE_TRADING_WINDOW");
   if (!add(`Daily trade cap (${limits.tradesToday}/${config.maxTradesPerDay})`, limits.tradesToday < config.maxTradesPerDay)) return fail("MAX_TRADES_PER_DAY");
   if (!add(`Daily loss limit (₹${Math.round(-Math.min(0, limits.realizedToday))} of ₹${config.maxDailyLoss})`, limits.realizedToday > -config.maxDailyLoss)) return fail("MAX_DAILY_LOSS");
   if (!add("Live quote available", Boolean(quote && quote.ltp > 0))) return fail("NO_LIVE_QUOTE");

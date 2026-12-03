@@ -84,8 +84,8 @@ describe("server-side auto-execution", () => {
     expect(h.deps.place).toHaveBeenCalledTimes(2);
   });
 
-  it("never enters outside 09:15-15:15 IST or on weekends", async () => {
-    const late = harness({}, "15:16");
+  it("never enters outside 09:15-15:30 IST or on weekends", async () => {
+    const late = harness({}, "15:30");
     await setVwapAutoTrader({ index: "NIFTY", enabled: true, strategy: "VWAP_EMA_SCALP" });
     expect(await vwapAutoTraderTick()).toEqual({ skipped: "hours" });
     expect(late.place).not.toHaveBeenCalled();

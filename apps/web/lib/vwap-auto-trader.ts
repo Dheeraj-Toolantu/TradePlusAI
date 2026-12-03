@@ -14,10 +14,10 @@ import type { PositionView, ScalperSettings } from "../../../services/paper-trad
  *
  * One trade at a time: while a VWAP-EMA trade is open on any index the trader does not even run the
  * strategy, and SmartScalper.place() refuses a new entry anyway. The next entry is allowed once that
- * trade has exited (target, SL or trailing SL, or a time / momentum / 15:15 / manual exit).
+ * trade has exited (target, SL or trailing SL, or a time / momentum / 15:30 / manual exit).
  *
  * Everything the placement path already enforces still applies: the kill switch, SAFE_MODE, daily
- * risk, broker health, the trade cap, the loss cool-down, each underlying's session (09:15-15:15 IST index options, 09:20-22:45 IST MCX). Paper only.
+ * risk, broker health, the trade cap, the loss cool-down, each underlying's session (09:15-15:30 IST index options, 09:20-22:45 IST MCX). Paper only.
  */
 
 export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER";
@@ -106,7 +106,7 @@ export async function vwapAutoTraderTick() {
     const { config } = state;
     state.lastRunAt = new Date(deps().now()).toISOString();
     if (!config.enabled || !config.indices.length) return { skipped: "off" as const };
-    // Each underlying has its own entry window (index options 09:15-15:15, MCX 09:20-22:45).
+    // Each underlying has its own entry window (index options 09:15-15:30, MCX 09:20-22:45).
     const now = deps().now();
     const tradable = config.indices.filter((index) => entryOpen(index, now));
     for (const index of config.indices.filter((item) => !tradable.includes(item))) record({ index, status: "BLOCKED", text: `Market closed for new entries (${entryWindowLabel(index)} on trading days)` });

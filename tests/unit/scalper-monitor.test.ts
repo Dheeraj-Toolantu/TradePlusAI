@@ -38,13 +38,13 @@ describe("server-side scalper exit monitor (defect 5)", () => {
     expect((await scalper.snapshot("NIFTY")).closed[0]).toMatchObject({ exitReason: "BREAKEVEN_STOP" });
   });
 
-  it("squares off at 15:15 even without a fresh quote, and never reads a missing spot as a broken level", async () => {
+  it("squares off at 15:30 even without a fresh quote, and never reads a missing spot as a broken level", async () => {
     const clock = { now: new Date("2026-11-02T10:05:00+05:30") };
     const scalper = await bookWithOpenScalp(clock);
     await scalperMonitorTick(deps(121, null)); // spot quote failed
     expect((await scalper.snapshot("NIFTY")).positions).toHaveLength(1);
-    clock.now = new Date("2026-11-02T15:16:00+05:30");
+    clock.now = new Date("2026-11-02T15:30:00+05:30");
     await scalperMonitorTick(deps(null, null));
-    expect((await scalper.snapshot("NIFTY")).closed[0]).toMatchObject({ exitReason: "SQUARE_OFF_15_15" });
+    expect((await scalper.snapshot("NIFTY")).closed[0]).toMatchObject({ exitReason: "SQUARE_OFF_15_30" });
   });
 });

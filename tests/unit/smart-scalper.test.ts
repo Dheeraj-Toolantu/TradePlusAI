@@ -109,7 +109,7 @@ describe("SmartScalper decisions", () => {
   it("waits outside the entry window", async () => {
     const bars = uptrendWithPullback();
     const spot = bars.at(-1)!.close;
-    const result = await new SmartScalper({ now: at("15:05"), hydrate: false }).scan({ symbol: "NIFTY", spot, bars, contracts: chain(spot), autoEntries: true });
+    const result = await new SmartScalper({ now: at("15:30"), hydrate: false }).scan({ symbol: "NIFTY", spot, bars, contracts: chain(spot), autoEntries: true });
     expect(result.decision.mode).toBe("WAIT");
     expect(result.positions).toHaveLength(0);
   });
@@ -144,10 +144,10 @@ describe("SmartScalper manual orders", () => {
     expect(done.positions).toHaveLength(0);
   });
 
-  it("refuses manual buys after the 15:15 IST square-off", async () => {
+  it("refuses manual buys after the 15:30 IST square-off", async () => {
     const [call] = chain(25000).filter((row) => row.contract === "CALL" && row.strike === 25000);
-    const late = await new SmartScalper({ now: at("15:20"), hydrate: false }).buy("NIFTY", call, 1);
-    expect("error" in late && late.error).toContain("09:15-15:15");
+    const late = await new SmartScalper({ now: at("15:30"), hydrate: false }).buy("NIFTY", call, 1);
+    expect("error" in late && late.error).toContain("09:15-15:30");
     expect(late.positions).toHaveLength(0);
   });
 });

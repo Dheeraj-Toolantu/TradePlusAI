@@ -267,17 +267,16 @@ const estimatedCostPerUnit = (entry: number, quantity: number) => round2(40 / Ma
 const FALLBACK_RISK_PCT = 0.15;
 const flag = (value: unknown, fallback: boolean) => (value === undefined || value === null || value === "" ? fallback : value !== false && value !== "false" && value !== 0);
 const STRATEGY_ID = "SMART_SCALPER";
-const SCALP_WINDOW = [9 * 60 + 20, 14 * 60 + 55] as const;
 const HEDGE_WINDOW = [9 * 60 + 45, 14 * 60 + 30] as const;
 /**
- * Sessions are per underlying (apps/web/lib/underlyings.ts): index options 09:15 to the 15:15
+ * Sessions are per underlying (apps/web/lib/underlyings.ts): index options 09:15 to the 15:30
  * square-off; MCX commodity options 09:00 to a 23:00 square-off, entries until 22:45.
  */
 const openOf = (underlying: string) => sessionFor(underlying).open;
 const squareOffOf = (underlying: string) => sessionFor(underlying).squareOff;
-/** The level engine's scalp / hedge windows: the index windows, or the commodity entry window. */
+/** The level engine's windows: scalps use the market's whole entry window; index hedges keep their narrower one. */
 const windowOf = (underlying: string, mode: "SCALP" | "HEDGE") => {
-  if (!isCommodity(underlying)) return mode === "HEDGE" ? HEDGE_WINDOW : SCALP_WINDOW;
+  if (!isCommodity(underlying) && mode === "HEDGE") return HEDGE_WINDOW;
   const session = sessionFor(underlying);
   return [session.entryStart, session.entryEnd] as const;
 };
@@ -689,7 +688,7 @@ export class SmartScalper {
     if (!sides.length) return { mode: "WAIT", side: null, read, reasons: [...reasons, "Volatile with no direction: standing aside"], gates: [], plan: null, daysToExpiry };
     const setups = sides.map((side) => findSpotSetup(input.bars, read, side, settings.minRiskReward)).filter((item): item is SpotSetup => item !== null);
     const window = windowOf(input.symbol, mode);
-    const timeGate: Gate = { label: `${mode === "HEDGE" ? "Hedge" : "Scalp"} entry window ${hhmm(window[0])}-${hhmm(window[1])} IST`, passed: minutes >= window[0] && minutes <= window[1] };
+    const timeGate: Gate = { label: `${mode === "HEDGE" ? "Hedge" : "Scalp"} entry window ${hhmm(window[0])}-${hhmm(window[1])} IST`, passed: minutes >= window[0] && minutes < window[1] }; // end exclusive, as entryOpen
     if (!setups.length) {
       const nearest = sides.map((side) => side === "CE" ? (read.supports[0] ? `support ${read.supports[0].price}` : null) : (read.resistances[0] ? `resistance ${read.resistances[0].price}` : null)).filter(Boolean).join(" / ");
       return { mode: "WAIT", side: sides.length === 1 ? sides[0] : null, read, reasons: [...reasons, `Waiting for price to reach ${nearest || "a level"} and reject it`], gates: [timeGate], plan: null, daysToExpiry };
@@ -767,7 +766,7 @@ export class SmartScalper {
   /**
    * Place a scalp confirmed elsewhere (the VWAP-EMA scalper on the algo page) into this paper book.
    * The book's own limits still decide: kill switch / safe mode, daily loss, loss streak and
-   * cool-down, trade cap, one engine position per index and the 15:15 square-off. The leg is
+   * cool-down, trade cap, one engine position per index and the 15:30 square-off. The leg is
    * re-priced at the live ask and the stop keeps its planned distance. A setup id is placed once.
    */
   place(underlying: string, plan: ScalperPlan, contracts: ScalperContract[], input: { setupId: string; settings?: Partial<ScalperSettings>; entryBlockedReason?: string; ruleLimits?: { maxTrades: number; maxConsecutiveLosses: number } }) {
@@ -781,7 +780,7 @@ export class SmartScalper {
       const weekday = new Date(now.getTime() + 330 * 60_000).getUTCDay();
       if (weekday === 0 || weekday === 6 || istMinutes(now) < openOf(underlying) || istMinutes(now) >= squareOffOf(underlying)) return { ...this.state(underlying), placed: false, error: `Scalper entries for ${underlying} are open ${hhmm(openOf(underlying))}-${hhmm(squareOffOf(underlying))} IST on trading days.` };
       // One VWAP-EMA trade at a time on ANY index: the next entry waits until the open trade exits
-      // (target, SL or trailing SL; or a time / momentum / 15:15 / manual exit).
+      // (target, SL or trailing SL; or a time / momentum / 15:30 / manual exit).
       const open = this.openEngineTrade();
       if (open) return { ...this.state(underlying), placed: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${open.label} on ${open.underlying}, SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL.` };
       const block = this.entryBlock(underlying, settings, input.entryBlockedReason);
@@ -979,7 +978,7 @@ export class SmartScalper {
       const value = this.netValue(position);
       const pnl = (value - position.entry) * this.quantity(position);
       let reason: string | null = null;
-      // Each position squares off at its own market's time (15:15 index options, 23:00 MCX).
+      // Each position squares off at its own market's time (15:30 index options, 23:00 MCX).
       if (minutes >= squareOffOf(position.underlying)) reason = `SQUARE_OFF_${hhmm(squareOffOf(position.underlying)).replace(":", "_")}`;
       else if (pnl <= -(position.maxLoss ?? settings.maxLossPerTrade)) reason = "MAX_LOSS_PER_TRADE";
       if (!reason && position.underlying === input.symbol) {

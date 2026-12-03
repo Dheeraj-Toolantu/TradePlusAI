@@ -57,8 +57,10 @@ describe("placing a VWAP-EMA scalp on the Smart Scalper", () => {
     expect(first.placed).toBe(true);
     const over = await capped.place("NIFTY", plan(), [contract], { setupId: "b", settings: { maxTrades: 1 } });
     expect(over.error).toMatch(/trade cap/);
-    const late = await new SmartScalper({ now: at("15:20"), hydrate: false }).place("NIFTY", plan(), [contract], { setupId: "late" });
-    expect(late.error).toMatch(/15:15/);
+    // The index session is 09:15-15:30: 15:25 is still open, 15:30 is not.
+    expect((await new SmartScalper({ now: at("15:25"), hydrate: false }).place("NIFTY", plan(), [contract], { setupId: "inside" })).placed).toBe(true);
+    const late = await new SmartScalper({ now: at("15:30"), hydrate: false }).place("NIFTY", plan(), [contract], { setupId: "late" });
+    expect(late.error).toMatch(/09:15-15:30/);
     const weekend = await new SmartScalper({ now: at("10:05", "2026-11-07"), hydrate: false }).place("NIFTY", plan(), [contract], { setupId: "sat" });
     expect(weekend.error).toMatch(/trading days/);
   });
