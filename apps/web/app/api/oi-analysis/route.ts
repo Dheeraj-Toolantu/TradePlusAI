@@ -4,6 +4,7 @@ import { storedStrikeSamples } from "../../../lib/oi-strike-samples";
 import { analyzeOi, type StrikeSample } from "../../../lib/oi-analysis";
 import { readOiTotals } from "../../../lib/oi-history";
 import { GrowwAdapter, createGrowwTransport } from "../../../../../adapters/groww/src/groww-adapter";
+import { featureOff } from "../../../lib/features";
 
 const INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
 const STALE_MS = 4 * 60_000;
@@ -42,6 +43,8 @@ async function vix() {
 // those after `since` when given; the page keeps the rest), for the strike chart and its replay.
 // GET ?summary=1[&date=]: the analysis (no strike rows) for NIFTY, BANK NIFTY and SENSEX.
 export async function GET(request: Request) {
+  const off = featureOff("OI_ANALYSIS");
+  if (off) return off;
   const params = new URL(request.url).searchParams;
   const date = params.get("date") || istDate(new Date());
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return NextResponse.json({ error: "date must be YYYY-MM-DD" }, { status: 400 });
