@@ -685,22 +685,25 @@ export default function ExecutionPage() {
   const onLiveModify = useCallback((id: string, changes: { stopLoss?: number; target?: number }, pin: string) => liveRequest({ action: "modify", orderId: id, pin, ...changes }, "modify"), [liveRequest]);
   const onLiveExit = useCallback((id: string, pin: string) => liveRequest({ action: "exit", orderId: id, pin }, "exit"), [liveRequest]);
   // ---- real money: arm / disarm automatic live orders (server-checked; PIN to arm) -----------
+  // With the PDL-BF desk selected, arming is for PDL-BF (trade 1 goes live; trade 2 stays on paper).
+  const armStrategyId: SignalStrategy | "PDL_BF" = pdlBfView ? "PDL_BF" : strategyId;
+  const armStrategyName = pdlBfView ? "PDL-BF (trade 1 only)" : strategy.name;
   /** Switch NEW trades between PAPER and LIVE (real money). LIVE arms today at exact lots with the PIN; PAPER disarms. */
   const setLiveMode = useCallback(async (target: "LIVE" | "PAPER", lots = 1, pin = ""): Promise<string | null> => {
-    if (target === "LIVE" && !window.confirm(`REAL MONEY: switch ${strategy.name} to LIVE at exactly ${lots} lot(s)?\n\nEvery confirmed setup today will be bought on Groww (intraday MIS) at ${lots} lot(s) with a stop-loss at Groww, without asking again. A trade the server limits cannot carry at that size is refused, never resized.`)) return "Cancelled";
+    if (target === "LIVE" && !window.confirm(`REAL MONEY: switch ${armStrategyName} to LIVE at exactly ${lots} lot(s)?\n\nEvery confirmed setup today will be bought on Groww (intraday MIS) at ${lots} lot(s) with a stop-loss at Groww, without asking again. A trade the server limits cannot carry at that size is refused, never resized.`)) return "Cancelled";
     if (target === "PAPER" && !window.confirm("Switch new trades back to PAPER? Open live positions stay open and keep being managed (exit them from the LIVE cards).")) return "Cancelled";
     setArming(true);
     try {
-      const response = await fetch("/api/live-orders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target === "LIVE" ? { action: "arm_auto", strategy: strategyId, lots, pin } : { action: "disarm_auto" }) });
+      const response = await fetch("/api/live-orders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target === "LIVE" ? { action: "arm_auto", strategy: armStrategyId, lots, pin } : { action: "disarm_auto" }) });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) { const text = `Switch to ${target} failed: ${data.error ?? "request failed"}`; setMessage(text); return String(data.error ?? "request failed"); }
-      const text = target === "LIVE" ? `LIVE trading ON: ${strategy.name}, exactly ${lots} lot(s), today only. Confirmed setups now go to Groww (with Automatic on, the server places them).` : "PAPER trading: new setups go to the paper book. Open live positions are still managed.";
+      const text = target === "LIVE" ? `LIVE trading ON: ${armStrategyName}, exactly ${lots} lot(s), today only. Confirmed setups now go to Groww (with Automatic on, the server places them).` : "PAPER trading: new setups go to the paper book. Open live positions are still managed.";
       setMessage(text);
       log(`[MODE] ${text}`, "info");
       return null;
     } catch { setMessage(`Switch to ${target} failed`); return "request failed"; }
     finally { setArming(false); void refreshLive(); }
-  }, [log, refreshLive, strategy.name, strategyId]);
+  }, [armStrategyId, armStrategyName, log, refreshLive]);
   const armLive = useCallback(async (arm: boolean) => {
     const error = await setLiveMode(arm ? "LIVE" : "PAPER", armLots, armPin);
     if (!error) setArmPin("");
@@ -1018,7 +1021,7 @@ export default function ExecutionPage() {
 
         <ScalperDesk symbol={symbol} onSymbolChange={switchIndex} chain={chain} expiry={chainExpiry} spot={quotes[symbol] ?? spot} onLog={log} onAutoChange={setAutoEnabled} refreshSignal={scalperRefresh} vwapScalp={vwapScalp} onPlaceVwapScalp={placeOnScalper} vwapAuto={autoTrader ? { enabled: autoOn, status: autoStatus, onChange: (enabled: boolean) => void toggleAutoTrader(enabled) } : null} pinnedElsewhere={pinnedElsewhere} signalStrategy={strategyId} onSignalStrategyChange={selectStrategy}
           pdlBf={{ selected: pdlBfView, onSelect: selectPdlBf, onLeave: () => setPdlBfView(false), auto: autoTrader ? { enabled: pdlAutoOn, status: pdlStatus, onChange: (enabled: boolean) => void togglePdlBfAuto(enabled) } : null }} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
-          liveMode={{ available: Boolean(live?.auto?.serverEnabled), reason: live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId, busy: arming, onChange: setLiveMode }} />
+          liveMode={{ available: Boolean(live?.auto?.serverEnabled), reason: live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId: armStrategyId, busy: arming, onChange: setLiveMode }} />
 
         <article className="mi-card exec-orders">
           <div className="exec-tabs" role="tablist">
@@ -1030,14 +1033,14 @@ export default function ExecutionPage() {
             <>
               <div className="exec-live-auto" role="region" aria-label="Live auto-trading">
                 <p className="mi-note"><b>Live auto-trading (real money)</b> · {live?.auto?.armed
-                  ? <><b className="loss">ARMED</b>: {live.auto.armed.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : "VWAP-EMA"}, exactly <b>{live.auto.armed.lots} lot(s)</b> per trade, today only. Confirmed setups go to Groww (intraday MIS) with a stop-loss at Groww.</>
+                  ? <><b className="loss">ARMED</b>: {live.auto.armed.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : live.auto.armed.strategy === "PDL_BF" ? "PDL-BF (trade 1; trade 2 stays paper)" : "VWAP-EMA"}, exactly <b>{live.auto.armed.lots} lot(s)</b> per trade, today only. Confirmed setups go to Groww (intraday MIS) with a stop-loss at Groww.</>
                   : live?.auto?.serverEnabled ? "not armed: setups go to the paper book." : `off on the server: ${[...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "status unavailable"}.`}</p>
                 {live?.auto?.serverEnabled ? (
                   <div className="exec-live-auto-row">
                     {live.auto.armed ? <button type="button" className="algo-exit" disabled={arming} onClick={() => void armLive(false)}>Disarm live auto</button> : <>
                       <label>Lots<select value={armLots} onChange={(event) => setArmLots(Number(event.target.value))}>{Array.from({ length: 10 }, (_, index) => index + 1).map((value) => <option key={value} value={value} disabled={value > (live.auto?.maxLotsPerOrder ?? 1)}>{value}{value > (live.auto?.maxLotsPerOrder ?? 1) ? " (above server max)" : ""}</option>)}</select></label>
                       <label className="exec-pin">Trading PIN<input type="password" inputMode="numeric" autoComplete="off" value={armPin} onChange={(event) => setArmPin(event.target.value)} /></label>
-                      <button type="button" className="algo-exit" disabled={arming || armPin.length < 6} onClick={() => void armLive(true)}>Arm {strategy.name} · {armLots} lot(s)</button>
+                      <button type="button" className="algo-exit" disabled={arming || armPin.length < 6} onClick={() => void armLive(true)}>Arm {armStrategyName} · {armLots} lot(s)</button>
                     </>}
                   </div>
                 ) : null}

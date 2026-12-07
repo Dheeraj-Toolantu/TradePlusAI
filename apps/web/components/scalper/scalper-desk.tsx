@@ -533,13 +533,13 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
           {liveMode ? (() => {
             const isLive = Boolean(liveMode.armed);
             const otherStrategy = isLive && liveMode.armed!.strategy !== liveMode.strategyId;
-            const canLive = liveMode.available && vwapMode;
-            const why = pdlMode ? "PDL-BF trades paper only; pick VWAP-EMA or NIFTY Sniper to trade live" : !vwapMode ? "Level scalper trades are paper only; pick VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
+            const canLive = liveMode.available && (vwapMode || pdlMode);
+            const why = !vwapMode && !pdlMode ? "Level scalper trades are paper only; pick PDL-BF, VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
             return (
               <span className={`scalper-money-mode${isLive ? " live" : ""}`} role="radiogroup" aria-label="Paper or live trading">
                 <small>Money</small>
                 <button type="button" role="radio" aria-checked={!isLive} className={!isLive ? "on" : ""} disabled={liveMode.busy} onClick={() => { setGoLive(false); if (isLive) void liveMode.onChange("PAPER"); }} title="New trades go to the paper book">Paper</button>
-                <button type="button" role="radio" aria-checked={isLive} className={isLive ? "on live" : ""} disabled={liveMode.busy || (!isLive && !canLive)} title={isLive ? `Live: ${liveMode.armed!.lots} lot(s) per trade${otherStrategy ? ` (armed for ${liveMode.armed!.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : "VWAP-EMA"})` : ""}` : canLive ? "Trade real money on Groww (lots + PIN)" : why} onClick={() => { if (!isLive) { setGoLiveError(null); setGoLiveLots(Math.min(goLiveLots, liveMode.maxLots)); setGoLive((value) => !value); } }}>
+                <button type="button" role="radio" aria-checked={isLive} className={isLive ? "on live" : ""} disabled={liveMode.busy || (!isLive && !canLive)} title={isLive ? `Live: ${liveMode.armed!.lots} lot(s) per trade${otherStrategy ? ` (armed for ${liveMode.armed!.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : liveMode.armed!.strategy === "PDL_BF" ? "PDL-BF" : "VWAP-EMA"})` : ""}` : canLive ? (pdlMode ? "Trade real money on Groww (lots + PIN): PDL-BF trade 1 goes live, trade 2 stays on paper" : "Trade real money on Groww (lots + PIN)") : why} onClick={() => { if (!isLive) { setGoLiveError(null); setGoLiveLots(Math.min(goLiveLots, liveMode.maxLots)); setGoLive((value) => !value); } }}>
                   {isLive ? `LIVE · ${liveMode.armed!.lots} lot${liveMode.armed!.lots > 1 ? "s" : ""}${otherStrategy ? " (other strategy)" : ""}` : "Live"}
                 </button>
                 {goLive && !isLive ? (

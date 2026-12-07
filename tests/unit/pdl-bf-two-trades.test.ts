@@ -190,6 +190,50 @@ describe("live runner: trade 2 (1m, 3 lots) and trade 1 (5m, 1 lot) on the same 
     expect(journal.find((entry) => entry.tradeType === "5M")).toMatchObject({ quantity: 65, status: "CLOSED", outcome: "TARGET_HIT" }); // fill + 35 passed its 1:2 target
   });
 
+  it("armed LIVE for PDL-BF: trade 1 goes to Groww at the armed lots (target 1:2 net), trade 2 stays on paper", async () => {
+    let premium = 102;
+    const runner = await runnerWith({ NIFTY: () => [row(NIFTY, premium)] }, { [NIFTY]: day() });
+    const sent: Array<Record<string, unknown>> = [];
+    const { configurePdlBfRunner } = runner;
+    const base = (globalThis as { __tradepulsePdlBf?: { deps: Record<string, unknown> } }).__tradepulsePdlBf!.deps;
+    configurePdlBfRunner({ deps: { ...base, liveArm: () => ({ lots: 2 }), placeLive: async (input) => { sent.push(input as unknown as Record<string, unknown>); return { ok: true, order: { id: "live-T1", price: 103.5, quantity: 130, stopLoss: 97, target: 117, createdAt: new Date().toISOString() } }; } } as never });
+    vi.setSystemTime(ist(DAY, "09:18", 6));
+    const first = await runner.runPdlBf("NIFTY");
+    expect(first.summary).toMatch(/trade 2 \(1m, 3 lots\)/);
+    expect(first.position).toMatchObject({ quantity: 195, trail: { rule: "PDL_BF" } }); // paper
+    expect(sent).toHaveLength(0);
+
+    premium = 103;
+    vi.setSystemTime(ist(DAY, "09:20", 6));
+    const second = await runner.runPdlBf("NIFTY");
+    expect(second.placed).toBe(true);
+    expect(second.summary).toMatch(/^LIVE PDL-BF NIFTY trade 1 \(5m, 2 lots, LIVE\)/);
+    expect(sent).toEqual([expect.objectContaining({ symbol: NIFTY, lots: 2, stopLoss: 97, strategy: "PDL_BF", netRewardRisk: 2 })]);
+    expect(String(sent[0].setupId)).toMatch(/^PDLBF/);
+    const { getScalper } = await import("../../apps/web/lib/scalper-instance");
+    expect((await getScalper().snapshot()).positions.filter((position) => position.trail?.rule === "PDL_BF")).toHaveLength(1); // only trade 2 on paper
+    const live = (await runner.pdlBfDashboard()).journal.find((entry) => entry.tradeType === "5M");
+    expect(live).toMatchObject({ mode: "LIVE", tradeId: "live-T1", quantity: 130, lots: 2, status: "OPEN" });
+
+    // The same setup is never sent twice.
+    await runner.runPdlBf("NIFTY");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("armed LIVE but Groww refuses: nothing is assumed and the setup is not placed on paper instead", async () => {
+    let premium = 102;
+    const runner = await runnerWith({ NIFTY: () => [row(NIFTY, premium)] }, { [NIFTY]: day() }, { trade2Enabled: false });
+    const base = (globalThis as { __tradepulsePdlBf?: { deps: Record<string, unknown> } }).__tradepulsePdlBf!.deps;
+    runner.configurePdlBfRunner({ deps: { ...base, liveArm: () => ({ lots: 1 }), placeLive: async () => ({ ok: false, error: "Live checks failed at 1 lot(s): Daily loss budget" }) } as never });
+    premium = 103;
+    vi.setSystemTime(ist(DAY, "09:20", 6));
+    const result = await runner.runPdlBf("NIFTY");
+    expect(result.placed).toBe(false);
+    expect(result.error).toMatch(/Daily loss budget/);
+    const { getScalper } = await import("../../apps/web/lib/scalper-instance");
+    expect((await getScalper().snapshot()).positions).toHaveLength(0);
+  });
+
   it("several strikes confirm: the best delta / gamma / theta strike is traded; then the strike is locked", async () => {
     const OTHER = "NIFTY26N1024900CE";
     const contracts = () => [row(OTHER, 102, { delta: 0.42, theta: -16, gamma: 0.0009 }), row(NIFTY, 102)];

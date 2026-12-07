@@ -5,6 +5,10 @@ import {
 import { journalEntryOnFill, journalExitUpdate, journalScaledExit, performanceStats, type PdlBfJournalEntry } from "../../../../services/strategy/src/pdl-bf/pdl-bf-journal";
 import { onScalperExit, valueOption, type PositionView, type ScalperContract, type ScalperPlan } from "../../../../services/paper-trading/src/smart-scalper";
 import { readSafeModeState } from "../../../../services/execution/src/safe-mode";
+import { readLiveConfig } from "../live/config";
+import { liveAutoArm } from "../live/auto-arm";
+import { liveService } from "../live/default-deps";
+import type { AutoPlaceInput } from "../live/service";
 import { getScalper } from "../scalper-instance";
 import { ensureScalperMonitor } from "../scalper-monitor";
 import * as store from "./journal-store";
@@ -34,7 +38,17 @@ export type PdlBfDeps = {
   now(): number;
   safety(): { blocked: string | null };
   availableFunds(): number;
+  /**
+   * Real money: the lots PDL-BF is armed for today (server live + auto switches on, armed with the PIN),
+   * or null for paper. Only trade 1 (5-minute confirmation) goes live; trade 2 stays on paper.
+   */
+  liveArm?(): { lots: number } | null;
+  /** Sends a live trade-1 order to Groww through the live service (its own limits accept or refuse it). */
+  placeLive?(input: AutoPlaceInput): Promise<LivePlaceResult>;
 };
+export type LivePlaceResult = { ok: boolean; error?: string; order?: { id: string; price: number; quantity: number; stopLoss?: number; target?: number; createdAt?: string } };
+/** Live PDL-BF targets at least 1:2 net of charges (a previous-4H-low setup's 1:1.5 is raised to 1:2 live). */
+export const LIVE_PDL_BF_MIN_REWARD_RISK = 2;
 
 export type PdlBfAlert = { at: string; level: "INFO" | "WARN" | "HIGH"; type: string; underlying: string; symbol?: string; optionType?: string; strike?: number; expiry?: string; pdl?: number; price?: number | null; state?: PdlBfState | string; text: string };
 export type ScannerRow = {
@@ -101,6 +115,15 @@ function defaultDeps(): PdlBfDeps {
     now: () => Date.now(),
     safety: () => { const safety = readSafeModeState(); return { blocked: safety.killSwitch ? `KILL_SWITCH_ACTIVE: ${safety.killSwitchReason}` : safety.safeMode ? `SAFE_MODE_ACTIVE: ${safety.safeModeReason}` : null }; },
     availableFunds: () => Number(process.env.PAPER_CAPITAL ?? 100_000),
+    liveArm: () => {
+      const live = readLiveConfig();
+      const arm = live.enabled && live.autoEnabled ? liveAutoArm(Date.now()) : null;
+      return arm && arm.strategy === "PDL_BF" ? { lots: arm.lots } : null;
+    },
+    placeLive: async (input) => {
+      const result = await liveService().autoPlace(input);
+      return result.ok ? { ok: true, order: result.order } : { ok: false, error: String(result.error ?? "refused") };
+    },
   };
 }
 const deps = () => (state.deps ??= defaultDeps());
@@ -359,11 +382,15 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   const placedViews: PositionView[] = [];
   const summaries: string[] = [];
   const scale = config.scaleOut[underlying as keyof typeof config.scaleOut];
+  // Real money: when PDL-BF is armed live, trade 1 goes to Groww at exactly the armed lots.
+  const liveArm = deps().placeLive ? deps().liveArm?.() ?? null : null;
   for (const candidate of pool) {
     const { row, setup, kind } = candidate;
     const oneMinute = kind === "1M";
-    const tradeName = oneMinute ? `trade 2 (1m, ${config.trade2Lots} lots)` : `trade 1 (5m, ${config.trade1Lots} lot${config.trade1Lots === 1 ? "" : "s"})`;
-    const decision = validateEntry(setup, candidate.quote, now, config, { tradesToday, realizedToday: stats.realized, availableFunds: deps().availableFunds() }, oneMinute ? { lots: config.trade2Lots, pointTarget: scale.t2Points } : { lots: config.trade1Lots });
+    const liveLots = !oneMinute && liveArm ? liveArm.lots : null;
+    const trade1Lots = liveLots ?? config.trade1Lots;
+    const tradeName = oneMinute ? `trade 2 (1m, ${config.trade2Lots} lots)` : `trade 1 (5m, ${trade1Lots} lot${trade1Lots === 1 ? "" : "s"}${liveLots !== null ? ", LIVE" : ""})`;
+    const decision = validateEntry(setup, candidate.quote, now, config, { tradesToday, realizedToday: stats.realized, availableFunds: deps().availableFunds() }, oneMinute ? { lots: config.trade2Lots, pointTarget: scale.t2Points } : { lots: trade1Lots });
     if (!decision.ok) {
       reasons.push(`${row.symbol} ${tradeName}: ${decision.reason}`);
       noteValidation(underlying, setup, `Entry validation failed: ${decision.reason} (${decision.checks.filter((check) => !check.passed).map((check) => check.label).join("; ")})`);
@@ -379,6 +406,43 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     const exits = oneMinute
       ? `1 lot at +${scale.t1Points} pts (stop → breakeven), 1 lot at +${scale.t2Points} pts or breakeven, the last lot trailed ${scale.trailPoints} pts (never below breakeven)`
       : `target 1:${rr}`;
+    if (liveLots !== null) {
+      const liveRr = Math.max(rr, LIVE_PDL_BF_MIN_REWARD_RISK);
+      alert({ level: "HIGH", type: "ORDER_SUBMITTED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `LIVE entry sent to Groww (${tradeName}, ${name}): BUY ${liveLots} lot(s) ${row.symbol} near ₹${plan.entryReference} · SL ₹${plan.stopLoss} at Groww · target 1:${liveRr} after charges` });
+      const result = await deps().placeLive!({
+        symbol: row.symbol, lots: liveLots, stopLoss: plan.stopLoss, target: plan.target, strategy: "PDL_BF", setupId: setup.setupId,
+        source: `AUTO PDL-BF ${underlying}`, netRewardRisk: liveRr,
+      }).catch((error: unknown): LivePlaceResult => ({ ok: false, error: error instanceof Error ? error.message : "live order failed" }));
+      if (!result.ok || !result.order) {
+        const error = result.error ?? "refused";
+        reasons.push(`${row.symbol} ${tradeName}: ${error}`);
+        alert({ level: "WARN", type: "ORDER_REJECTED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: plan.entryReference, state: "ENTRY_PENDING", text: `LIVE entry not placed (${tradeName}): ${error}. No position assumed.` });
+        noteValidation(underlying, setup, `Live entry not placed: ${error}`);
+        continue;
+      }
+      tradesToday += 1;
+      const order = result.order;
+      const stop = Number(order.stopLoss ?? plan.stopLoss);
+      const target = Number(order.target ?? plan.target);
+      const entry: PdlBfJournalEntry = {
+        ...journalEntryOnFill(setup, {
+          tradeId: order.id, entryTime: Date.parse(order.createdAt ?? "") || now, entryPrice: order.price, quantity: order.quantity, lots: Math.round(order.quantity / lot),
+          stopLoss: stop, target, entryReference: plan.entryReference, mode: "LIVE",
+          notes: `${tradeName}; ${name} setup; target 1:${liveRr} after charges; stop-loss order at Groww; exit is managed and recorded under Live positions; volume ${row.volume}; OI ${row.openInterest}`,
+        }, now),
+        tradeType: kind,
+      };
+      state.journalCache.set(entry.tradeId, entry);
+      state.placed.set(setup.setupId, { symbol: row.symbol, tradeId: order.id, status: { state: "POSITION_OPEN" } });
+      void store.saveJournalEntry(entry).catch((error: unknown) => console.warn("PDL-BF journal write failed:", error instanceof Error ? error.message : error));
+      void store.saveSignal({ ...signalRecord(underlying, setup), state: "POSITION_OPEN", entryReferencePrice: plan.entryReference, stopLoss: stop, target }).catch(() => undefined);
+      const signal = state.signals.get(setup.setupId);
+      if (signal) state.signals.set(setup.setupId, { ...signal, entryReference: plan.entryReference, stopLoss: stop, target, state: "POSITION_OPEN", validation: "Placed LIVE" });
+      const summary = `LIVE PDL-BF ${underlying} ${tradeName}: BUY ${row.symbol} × ${order.quantity} @ ₹${order.price} (Groww MIS) · SL ₹${stop} at Groww · T ₹${target} (1:${liveRr} net) · ${name} ₹${setup.reference.level}`;
+      alert({ level: "HIGH", type: "ORDER_FILLED", underlying, symbol: row.symbol, optionType: setup.contract.optionType, strike: row.strike, expiry: row.expiry, pdl: setup.reference.level, price: order.price, state: "POSITION_OPEN", text: `Entry filled (LIVE): ${summary}` });
+      summaries.push(summary);
+      continue;
+    }
     const scalperPlan: ScalperPlan = {
       kind: "SCALP", side: setup.contract.optionType,
       legs: [{ symbol: row.symbol, contract: row.contract, strike: row.strike, side: "BUY", price: plan.entryReference, valuation: valueOption(row, chain.spot) }],
@@ -429,7 +493,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
     placedViews.push(position);
     summaries.push(summary);
   }
-  if (placedViews.length) return { placed: true, waiting: false, summary: summaries.join(" | "), position: placedViews[0] };
+  if (summaries.length) return { placed: true, waiting: false, summary: summaries.join(" | "), position: placedViews[0] };
   return { placed: false, waiting: false, error: `PDL-BF entry skipped: ${reasons.join("; ")}`, reasons, summary: "" };
 }
 

@@ -7,7 +7,8 @@ import { istClock } from "./config";
  * server process: it expires at the end of the IST day and on any restart (re-arm to resume), and
  * disarming needs no PIN.
  */
-export type AutoStrategy = "NIFTY_SNIPER" | "VWAP_EMA_SCALP";
+export type AutoStrategy = "NIFTY_SNIPER" | "VWAP_EMA_SCALP" | "PDL_BF";
+export const AUTO_STRATEGIES: readonly AutoStrategy[] = ["NIFTY_SNIPER", "VWAP_EMA_SCALP", "PDL_BF"];
 export type LiveAutoArm = { strategy: AutoStrategy; lots: number; armedAt: string; date: string };
 
 type ArmState = { arm: LiveAutoArm | null; consumed: Map<string, string> };
