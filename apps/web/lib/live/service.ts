@@ -4,7 +4,7 @@ import type { GrowwInstrument } from "../../../../adapters/groww/src/groww-instr
 import type { OrderRecord } from "../firestore-orders";
 import { confirmSecret, istClock, pinMatches, readLiveConfig, type LiveConfig } from "./config";
 import { consumeNonce, issueToken, verifyToken, type LiveTicket } from "./confirm-token";
-import { claimLiveSetup, liveAutoArm, setLiveAutoArm, type AutoStrategy } from "./auto-arm";
+import { AUTO_STRATEGIES, claimLiveSetup, liveAutoArm, setLiveAutoArm, type AutoStrategy } from "./auto-arm";
 import { moneyTrailError, moneyTrailPrices, sniperTrail, type MoneyTrailConfig, type TrailStageName } from "../../../../services/paper-trading/src/scalper-trail";
 
 // Real-money order lifecycle (manual confirmation per order, app-managed exits):
@@ -40,6 +40,12 @@ export type AutoPlaceInput = PreviewInput & {
   trailRule?: "SNIPER";
   /** Rupee P&L stop / trail / target on the whole position; replaces the trail rule and partial booking. */
   moneyTrail?: MoneyTrailConfig;
+  /**
+   * Target from reward:risk instead of `target`: the lowest tick at which the reward is at least this
+   * multiple of the risk AFTER charges, at the ticket's limit price (the measure the live R:R check uses).
+   * Never below the server's minimum. Used by PDL-BF, whose stop is a premium level (the confirmation low).
+   */
+  netRewardRisk?: number;
 };
 
 const FILLED = new Set(["EXECUTED", "COMPLETED", "COMPLETE", "FILLED"]);
@@ -67,6 +73,21 @@ export function estimateCharges(entry: number, exit: number, quantity: number, e
   const stamp = buyValue * 0.00003;
   const gst = (brokerage + transaction + sebi) * 0.18;
   return round2(brokerage + stt + transaction + sebi + stamp + gst);
+}
+
+/** The lowest tick-aligned target whose reward after charges is at least `rewardRisk` x the loss at the stop (with charges). */
+export function netRewardTarget(ticket: Pick<LiveTicket, "limitPrice" | "stopLoss" | "quantity" | "exchange" | "tickSize">, rewardRisk: number): number {
+  const { limitPrice: entry, stopLoss: stop, quantity, exchange } = ticket;
+  const tick = ticket.tickSize > 0 ? ticket.tickSize : 0.05;
+  if (!(entry > stop) || !(quantity > 0)) return round2(entry);
+  const maxLoss = (entry - stop) * quantity + estimateCharges(entry, stop, quantity, exchange);
+  let target = tickUp(entry + rewardRisk * (entry - stop), tick);
+  for (let step = 0; step < 100_000; step += 1) {
+    const reward = (target - entry) * quantity - estimateCharges(entry, target, quantity, exchange);
+    if (round2(reward / maxLoss) >= rewardRisk) return target;
+    target = round2(target + tick);
+  }
+  return target;
 }
 
 export type DailyState = { date: string; tradesToday: number; realizedPnl: number; openPositions: OrderRecord[]; openRisk: number };
@@ -209,6 +230,9 @@ export class LiveTradingService {
     const money = input.moneyTrail && moneyTrailError(input.moneyTrail) === null ? input.moneyTrail : undefined;
     const built = await this.buildTicket({ ...input, lots: arm.lots });
     if (!built.ticket) return { ok: false as const, status: 422, error: built.error ?? "Invalid ticket" };
+    if (!money && input.netRewardRisk && built.ticket.limitPrice > 0) {
+      built.ticket = { ...built.ticket, target: netRewardTarget(built.ticket, Math.max(input.netRewardRisk, config.limits.minRewardRisk)) };
+    }
     if (money && built.ticket.limitPrice > 0) {
       // The ₹ rule's stop and target (at the limit price) are what the live checks (reward:risk, daily loss) see.
       const prices = moneyTrailPrices({ entry: built.ticket.limitPrice, quantity: built.ticket.quantity, bestPnl: 0, config: money, tick: built.ticket.tickSize });
@@ -228,8 +252,8 @@ export class LiveTradingService {
     const config = this.config();
     if (!config.enabled) return { ok: false as const, status: 403, error: `Live trading is disabled on the server: ${config.disabledReasons.join("; ")}` };
     if (!config.autoEnabled) return { ok: false as const, status: 403, error: "Set LIVE_AUTO_EXECUTION_ENABLED=true on the server to allow automatic live orders" };
-    const strategy = input.strategy === "VWAP_EMA_SCALP" ? "VWAP_EMA_SCALP" : input.strategy === "NIFTY_SNIPER" ? "NIFTY_SNIPER" : null;
-    if (!strategy) return { ok: false as const, status: 400, error: "Strategy must be NIFTY_SNIPER or VWAP_EMA_SCALP" };
+    const strategy = AUTO_STRATEGIES.find((item) => item === input.strategy) ?? null;
+    if (!strategy) return { ok: false as const, status: 400, error: `Strategy must be one of ${AUTO_STRATEGIES.join(", ")}` };
     const lots = Number(input.lots);
     if (!Number.isInteger(lots) || lots < 1 || lots > 10) return { ok: false as const, status: 400, error: "Lots must be a whole number from 1 to 10" };
     if (lots > config.limits.maxLotsPerOrder) return { ok: false as const, status: 403, error: `${lots} lots is above the server's LIVE_MAX_LOTS_PER_ORDER (${config.limits.maxLotsPerOrder}); raise it on the server or arm fewer lots` };

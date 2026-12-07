@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { BrokerOrderRequest } from "../../packages/broker-contracts/src/broker-adapter";
 import type { GrowwInstrument } from "../../adapters/groww/src/groww-instruments";
 import type { OrderRecord } from "../../apps/web/lib/firestore-orders";
-import { LiveTradingService, estimateCharges, resetLiveMonitor, type LiveDeps } from "../../apps/web/lib/live/service";
+import { LiveTradingService, estimateCharges, netRewardTarget, resetLiveMonitor, type LiveDeps } from "../../apps/web/lib/live/service";
 import { resetLiveAutoArm } from "../../apps/web/lib/live/auto-arm";
 
 const MONDAY_1030_IST = Date.parse("2026-09-28T05:00:00Z");
@@ -261,6 +261,26 @@ describe("LiveTradingService automatic real-money orders", () => {
     expect((await service.autoPlace(auto())).error).toMatch(/not armed/);
     expect((await service.armAuto({ pin: "000000", strategy: "NIFTY_SNIPER", lots: 3 })).status).toBe(401);
     expect(h.orders).toHaveLength(0);
+  });
+
+  it("arms PDL-BF and sets its target at the lowest tick that clears the minimum reward:risk after charges", async () => {
+    const h = harness(AUTO_ENV);
+    const service = new LiveTradingService(h.deps);
+    expect((await service.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 })).ok).toBe(true);
+    expect((await service.armAuto({ pin: "482913", strategy: "SOMETHING_ELSE", lots: 1 })).error).toMatch(/PDL_BF/);
+    // A gross 1:2 target fails the after-charges check; netRewardRisk lifts it just enough.
+    const result = await service.autoPlace(auto({ strategy: "PDL_BF", lots: 1, stopLoss: 90, target: 1, netRewardRisk: 1.5 }));
+    if (!result.ok) throw new Error(result.error);
+    expect(h.orders[0]).toMatchObject({ side: "BUY", orderType: "LIMIT", product: "MIS", quantity: 65 });
+    expect(result.order.strategy).toBe("LIVE_AUTO_PDL_BF");
+    const ticket = { limitPrice: 100.5, stopLoss: 90, quantity: 65, exchange: "NSE" as const, tickSize: 0.05 };
+    const target = netRewardTarget(ticket, 2); // the server minimum (2) beats the requested 1.5
+    expect(result.order.target).toBe(target);
+    const maxLoss = (100.5 - 90) * 65 + estimateCharges(100.5, 90, 65, "NSE");
+    const net = (t: number) => ((t - 100.5) * 65 - estimateCharges(100.5, t, 65, "NSE")) / maxLoss;
+    expect(net(target)).toBeGreaterThanOrEqual(2 - 0.005);
+    expect(net(target - 0.05)).toBeLessThan(2 - 0.005);
+    expect(target).toBeGreaterThan(100.5 + 2 * 10.5);
   });
 
   it("will not arm more lots than the server allows per order", async () => {
