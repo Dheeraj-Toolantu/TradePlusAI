@@ -65,10 +65,8 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
 }
 
 export async function GET(request: Request) {
-  const params = new URL(request.url).searchParams;
-  const symbol = (params.get("symbol") ?? "NIFTY").toUpperCase();
-  // full=1 returns every strike within ±3% sorted by strike (strategy builder needs both wings).
-  const full = params.get("full") === "1";
+  const symbol = (new URL(request.url).searchParams.get("symbol") ?? "NIFTY").toUpperCase();
+  const full = new URL(request.url).searchParams.get("full") === "true";
   try {
     // NSE / BSE index options or MCX commodity options, as Groww's instrument catalog lists them.
     const derivatives = await derivativesFor(symbol);

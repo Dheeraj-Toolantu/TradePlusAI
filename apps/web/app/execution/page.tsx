@@ -42,9 +42,9 @@ type ScalpPlan = {
 };
 type ScalpCalc = {
   rr_choice: "1:1" | "1:2";
-  tape: { side?: "CE" | "PE" | null; close?: number; vwap?: number; ema5?: number; ema9?: number; ema21?: number; atr?: number; vwap_slope?: number; vwap_extension_atr?: number; volume_ratio?: number | null; risk_points?: number; reason?: string; adx?: number; plus_di?: number; minus_di?: number };
+  tape?: { side?: "CE" | "PE" | null; close?: number; vwap?: number; ema5?: number; ema9?: number; ema21?: number; atr?: number; vwap_slope?: number; vwap_extension_atr?: number; volume_ratio?: number | null; risk_points?: number; reason?: string; adx?: number; plus_di?: number; minus_di?: number };
   trigger?: { time: string; close: number; adx?: { value: number; plus_di: number; minus_di: number; rising: boolean | null } } | null;
-  criteria: ScalpCriterion[];
+  criteria?: ScalpCriterion[] | null;
   candidates: ScalpCandidate[];
   selected: ScalpCandidate | null;
   plan: ScalpPlan | null;
@@ -408,7 +408,6 @@ export default function ExecutionPage() {
         }
         if (payload.type === "markets" && Array.isArray(payload.quotes)) {
           stopPolling();
-          setStreamStatus("live");
           applyMarkets(payload.quotes);
           return;
         }
@@ -813,8 +812,9 @@ export default function ExecutionPage() {
   const regime = analysis?.calculations?.regime;
   const { vwap, ema20, ema50 } = underlying;
   const scalp = analysis?.calculations?.scalp;
+  const scalpCriteria = Array.isArray(scalp?.criteria) ? scalp.criteria : [];
   const scalpPlan = scalp?.plan ?? null;
-  const scalpSide = scalp?.selected?.type ?? scalp?.tape.side ?? null;
+  const scalpSide = scalp?.selected?.type ?? scalp?.tape?.side ?? null;
   // Pipeline gate codes are shared with the other strategies; name them for this one.
   const sniperRead = analysis?.calculations?.sniper;
   const GATE_LABELS: Record<string, string> = sniperSelected
@@ -856,10 +856,10 @@ export default function ExecutionPage() {
       : scalpPlan?.entry && scalpPlan.stop_loss && scalpPlan.target ? { entry: scalpPlan.entry, stop: scalpPlan.stop_loss, target: scalpPlan.target, quantity: scalpPlan.quantity, rrChoice: scalp.rr_choice, riskReward: scalpPlan.risk_reward, netRiskReward: scalpPlan.net_risk_reward } : null;
     const failedGates = (analysis?.pipeline?.gates ?? []).filter((gate) => !gate.passed).map((gate) => GATE_LABELS[gate.code] ?? gate.code.toLowerCase().replaceAll("_", " "));
     return {
-      confirmed, setupId: confirmed ? setup?.setup_id ?? null : null, side: scalp.tape.side ?? null, selected: picked, plan: planned, triggerTime: setup?.trigger_time ?? scalp.trigger?.time ?? null,
-      criteriaMet: scalp.criteria.filter((item) => item.passed).length, criteriaTotal: scalp.criteria.length,
-      waitingOn: [...scalp.criteria.filter((item) => !item.passed).map((item) => item.name), ...(scalp.criteria.every((item) => item.passed) ? failedGates : [])],
-      reason: String(analysis?.strategy_reason ?? scalp.tape.reason ?? ""),
+      confirmed, setupId: confirmed ? setup?.setup_id ?? null : null, side: scalp.tape?.side ?? null, selected: picked, plan: planned, triggerTime: setup?.trigger_time ?? scalp.trigger?.time ?? null,
+      criteriaMet: scalpCriteria.filter((item) => item.passed).length, criteriaTotal: scalpCriteria.length,
+      waitingOn: [...scalpCriteria.filter((item) => !item.passed).map((item) => item.name), ...(scalpCriteria.length > 0 && scalpCriteria.every((item) => item.passed) ? failedGates : [])],
+      reason: String(analysis?.strategy_reason ?? scalp.tape?.reason ?? ""),
     };
   }, [analysis, riskReward, scalp, scalpPlan, sniperRead, sniperSelected]);
   const profileLevels: ChartLevel[] = useMemo(() => scalp?.profile ? [
@@ -946,7 +946,7 @@ export default function ExecutionPage() {
             </div>
             {scalp && (
               <ul className="exec-criteria" aria-label="Scalper criteria">
-                {scalp.criteria.map((item) => <li key={item.key} className={item.passed ? "gain" : "warning"}><b>{item.passed ? "✓" : "✗"} {item.name}</b> {item.detail}</li>)}
+                {scalpCriteria.map((item) => <li key={item.key} className={item.passed ? "gain" : "warning"}><b>{item.passed ? "✓" : "✗"} {item.name}</b> {item.detail}</li>)}
               </ul>
             )}
             {scalp?.selected && (
@@ -973,7 +973,7 @@ export default function ExecutionPage() {
                 <PremiumChart bars={premiumBars} levels={profileLevels} riskReward={rrBox} height={280} />
               </div>
             ) : null}
-            <p className="mi-note">{String(analysis?.strategy_reason ?? scalp?.tape.reason ?? analysis?.reason ?? "Waiting for the engine…")}</p>
+            <p className="mi-note">{String(analysis?.strategy_reason ?? scalp?.tape?.reason ?? analysis?.reason ?? "Waiting for the engine…")}</p>
             {analysis?.pipeline ? (
               <p className="mi-note"><b>Rule gates {analysis.pipeline.gates.filter((gate) => gate.passed).length}/{analysis.pipeline.gates.length} passing</b>: every gate must pass; one red gate blocks the trade. Auto-place and the server re-check use the same gates.</p>
             ) : null}
@@ -981,10 +981,10 @@ export default function ExecutionPage() {
             {!sniperSelected ? <details className="mi-management">
               <summary>Show calculations</summary>
               <div className="exec-calcs">
-                <span>Close <b>{calc(scalp?.tape.close)}</b></span><span>VWAP <b>{calc(scalp?.tape.vwap)}</b> <small>{scalp?.tape.vwap_slope !== undefined ? `${scalp.tape.vwap_slope >= 0 ? "+" : ""}${calc(scalp.tape.vwap_slope)} pts / 5m` : ""}</small></span>
-                <span>Trend EMA 9 / 21 <b>{calc(scalp?.tape.ema9)} / {calc(scalp?.tape.ema21)}</b></span><span>Entry EMA 5 / 9 <b>{calc(scalp?.tape.ema5)} / {calc(scalp?.tape.ema9)}</b></span><span>ATR (1m) <b>{calc(scalp?.tape.atr)}</b></span><span>From VWAP <b>{calc(scalp?.tape.vwap_extension_atr)} ATR</b></span>
+                <span>Close <b>{calc(scalp?.tape?.close)}</b></span><span>VWAP <b>{calc(scalp?.tape?.vwap)}</b> <small>{scalp?.tape?.vwap_slope !== undefined ? `${scalp.tape.vwap_slope >= 0 ? "+" : ""}${calc(scalp.tape.vwap_slope)} pts / 5m` : ""}</small></span>
+                <span>Trend EMA 9 / 21 <b>{calc(scalp?.tape?.ema9)} / {calc(scalp?.tape?.ema21)}</b></span><span>Entry EMA 5 / 9 <b>{calc(scalp?.tape?.ema5)} / {calc(scalp?.tape?.ema9)}</b></span><span>ATR (1m) <b>{calc(scalp?.tape?.atr)}</b></span><span>From VWAP <b>{calc(scalp?.tape?.vwap_extension_atr)} ATR</b></span>
                 <span>Trigger <b>{scalp?.trigger ? scalp.trigger.time.slice(11, 16) : "--"}</b></span>
-                <span>ADX(14) on trigger <b className={scalp?.trigger?.adx ? (scalp.trigger.adx.value > 20 ? "gain" : "warning") : undefined}>{calc(scalp?.trigger?.adx?.value)}</b> <small>{scalp?.trigger?.adx ? `+DI ${calc(scalp.trigger.adx.plus_di)} / −DI ${calc(scalp.trigger.adx.minus_di)}${scalp.trigger.adx.rising === null ? "" : scalp.trigger.adx.rising ? " · rising" : " · falling"} · needs > 20` : `now ${calc(scalp?.tape.adx)} · needs > 20 on the trigger`}</small></span><span>Futures volume <b>{scalp?.tape.volume_ratio ? `${calc(scalp.tape.volume_ratio)}×` : "--"}</b></span>
+                <span>ADX(14) on trigger <b className={scalp?.trigger?.adx ? (scalp.trigger.adx.value > 20 ? "gain" : "warning") : undefined}>{calc(scalp?.trigger?.adx?.value)}</b> <small>{scalp?.trigger?.adx ? `+DI ${calc(scalp.trigger.adx.plus_di)} / −DI ${calc(scalp.trigger.adx.minus_di)}${scalp.trigger.adx.rising === null ? "" : scalp.trigger.adx.rising ? " · rising" : " · falling"} · needs > 20` : `now ${calc(scalp?.tape?.adx)} · needs > 20 on the trigger`}</small></span><span>Futures volume <b>{scalp?.tape?.volume_ratio ? `${calc(scalp.tape.volume_ratio)}×` : "--"}</b></span>
                 <span>PCR (OI) <b>{calc(scalp?.pcr?.pcr)}</b> <small>{scalp?.pcr?.pcr_change_5m !== null && scalp?.pcr?.pcr_change_5m !== undefined ? `${scalp.pcr.pcr_change_5m >= 0 ? "+" : ""}${scalp.pcr.pcr_change_5m} / 5m` : ""}</small></span>
                 <span>OI flow score <b>{calc(scalp?.oi?.oi_direction_score)}</b></span><span>ATM {calc(scalp?.oi?.atm_strike)} <b>{[scalp?.oi?.atm_activity?.CE && `CE ${scalp.oi.atm_activity.CE.replaceAll("_", " ").toLowerCase()}`, scalp?.oi?.atm_activity?.PE && `PE ${scalp.oi.atm_activity.PE.replaceAll("_", " ").toLowerCase()}`].filter(Boolean).join(", ") || "--"}</b></span>
                 <span>OI wall <b>{calc(scalp?.oi?.wall)}</b> <small>{scalp?.oi?.room_points ? `${calc(scalp.oi.room_points)} pts away` : ""}</small></span>
@@ -1102,4 +1102,3 @@ export default function ExecutionPage() {
     </main>
   );
 }
-

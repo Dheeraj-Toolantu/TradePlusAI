@@ -11,12 +11,16 @@ export type HubListener = (changed: { cash: Map<string, QuoteTick>; fno: Map<str
 
 type Options = { intervalMs?: number; maxBackoffMs?: number; setTimer?: typeof setTimeout; clearTimer?: typeof clearTimeout };
 
+export const MIN_QUOTE_POLL_MS = 5_000;
+export const DEFAULT_QUOTE_POLL_MS = 5_000;
+
 const SOURCE: Record<GrowwSegment, string> = { CASH: "Groww real-time market quote", FNO: "Groww real-time F&O quote" };
 
 /**
  * One Groww poller shared by every socket. Each tick fetches the union of all subscriptions in
  * batched LTP calls, so ten open tabs cost the same broker budget as one, and only prices that
- * changed are pushed. Throttling backs the loop off instead of hammering a 429.
+ * changed are pushed. A five-second floor leaves request budget for other market-data endpoints;
+ * throttling backs the loop off instead of hammering a 429.
  */
 export class QuoteHub {
   private readonly subscriptions = new Map<string, Subscription>();
@@ -32,8 +36,8 @@ export class QuoteHub {
   private readonly clearTimer: typeof clearTimeout;
 
   constructor(private readonly fetchLtp: LtpFetcher, options: Options = {}) {
-    this.intervalMs = options.intervalMs ?? 1500;
-    this.maxBackoffMs = options.maxBackoffMs ?? 60_000;
+    this.intervalMs = Math.max(MIN_QUOTE_POLL_MS, options.intervalMs ?? DEFAULT_QUOTE_POLL_MS);
+    this.maxBackoffMs = options.maxBackoffMs ?? 5 * 60_000;
     this.setTimer = options.setTimer ?? setTimeout;
     this.clearTimer = options.clearTimer ?? clearTimeout;
   }
@@ -100,8 +104,24 @@ export class QuoteHub {
       const fno = fnoResult.status === "fulfilled" ? fnoResult.value : new Map<string, number>();
       const now = new Date().toISOString();
       const changed = { cash: this.apply("CASH", cash, now), fno: this.apply("FNO", fno, now) };
-      this.failures = 0;
+      const errors = [cashResult, fnoResult].filter((result): result is PromiseRejectedResult => result.status === "rejected").map((result) => result.reason);
       const gotAny = cash.size + fno.size > 0;
+      if (errors.length) {
+        this.failures += 1;
+        const limited = errors.some(isRateLimitError);
+        const hints = errors.map((error) => Number((error as { retryAfterMs?: number })?.retryAfterMs)).filter((value) => Number.isFinite(value) && value > 0);
+        const backoff = Math.min(this.maxBackoffMs, this.intervalMs * 2 ** Math.min(this.failures, 6));
+        delay = limited && hints.length ? Math.min(this.maxBackoffMs, Math.max(...hints, this.intervalMs)) : backoff;
+        this.status = {
+          state: limited ? "rate-limited" : "unavailable",
+          detail: errors.map((error) => error instanceof Error ? error.message : "Groww quotes unavailable").join("; ").slice(0, 240),
+          retryAt: new Date(Date.now() + delay).toISOString(),
+          updatedAt: gotAny ? now : this.status.updatedAt,
+        };
+        this.emit(changed);
+        return;
+      }
+      this.failures = 0;
       this.status = gotAny ? { state: "live", updatedAt: now } : { state: "unavailable", detail: "Groww returned no prices for the subscribed symbols", updatedAt: this.status.updatedAt };
       this.emit(changed);
     } catch (error) {

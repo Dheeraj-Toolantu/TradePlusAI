@@ -5,8 +5,10 @@ import { RateLimitError, createRateLimiter, isRateLimitError } from "../../adapt
 
 const manualTimers = () => {
   const pending: Array<() => void> = [];
+  const delays: number[] = [];
   return {
-    setTimer: ((fn: () => void) => { pending.push(fn); return pending.length as unknown as ReturnType<typeof setTimeout>; }) as unknown as typeof setTimeout,
+    delays,
+    setTimer: ((fn: () => void, delay = 0) => { pending.push(fn); delays.push(delay); return pending.length as unknown as ReturnType<typeof setTimeout>; }) as unknown as typeof setTimeout,
     clearTimer: (() => undefined) as unknown as typeof clearTimeout,
     flush: async () => { const next = pending.splice(0); for (const fn of next) fn(); await new Promise((resolve) => setTimeout(resolve, 0)); },
   };
@@ -82,6 +84,19 @@ describe("batched LTP fetcher", () => {
 });
 
 describe("shared quote hub", () => {
+  it("enforces a five-second minimum polling interval", async () => {
+    const timers = manualTimers();
+    const hub = new QuoteHub(async (symbols) => new Map(symbols.map((symbol) => [symbol, 100])), {
+      intervalMs: 1000,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+    hub.setSubscription("a", { cash: ["NIFTY"], fno: [] });
+    await timers.flush();
+    expect(timers.delays).toEqual([0, 5000]);
+    hub.stop();
+  });
+
   it("polls the union of every subscription once and pushes only changes", async () => {
     const timers = manualTimers();
     const calls: Array<{ symbols: string[]; segment: string }> = [];
@@ -122,7 +137,7 @@ describe("shared quote hub", () => {
     expect(hub.snapshot({ cash: ["NIFTY"], fno: [] }).cash[0].price).toBe(100);
   });
 
-  it("keeps index quotes live when the option quotes fail", async () => {
+  it("keeps index quotes when the option quotes fail", async () => {
     const timers = manualTimers();
     const hub = new QuoteHub(async (symbols, segment) => {
       if (segment === "FNO") throw new RateLimitError("Groww rate limit reached", 30_000);
@@ -132,8 +147,25 @@ describe("shared quote hub", () => {
     hub.subscribe((_changed, status) => states.push(status.state));
     hub.setSubscription("a", { cash: ["NIFTY"], fno: ["NIFTY26N1024900CE"] });
     await timers.flush();
-    expect(states).toEqual(["live"]);
+    expect(states).toEqual(["rate-limited"]);
     expect(hub.snapshot({ cash: ["NIFTY"], fno: [] }).cash[0].price).toBe(24_900);
+  });
+
+  it("keeps successful index quotes when the options segment is rate-limited", async () => {
+    const timers = manualTimers();
+    const hub = new QuoteHub(async (symbols, segment) => {
+      if (segment === "FNO") throw new RateLimitError("Groww options quotes are rate-limited", 30_000);
+      return new Map(symbols.map((symbol) => [symbol, 25_000]));
+    }, { intervalMs: 1000, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+    const updates: Array<{ cash: string[]; state: string }> = [];
+    hub.subscribe((changed, status) => updates.push({ cash: [...changed.cash.keys()], state: status.state }));
+
+    hub.setSubscription("a", { cash: ["NIFTY"], fno: ["NIFTY25O0725000CE"] });
+    await timers.flush();
+
+    expect(updates.at(-1)).toEqual({ cash: ["NIFTY"], state: "rate-limited" });
+    expect(hub.snapshot({ cash: ["NIFTY"], fno: [] }).cash[0].price).toBe(25_000);
+    hub.stop();
   });
 });
 

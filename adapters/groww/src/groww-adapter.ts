@@ -79,12 +79,17 @@ export function marketDataTtl(path: string, requested: number | undefined, ms = 
   return requested ?? GET_CACHE_TTL_MS;
 }
 const RATE_LIMIT_COOLDOWN_MS = 30_000;
-const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
+const TOKEN_RATE_LIMIT_COOLDOWN_MS = 5 * 60_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 5 * 60_000;
 
 /** Honour Groww's Retry-After when present, otherwise back off for the default cooldown. */
-function cooldownFor(response: Response): number {
-  const header = Number(response.headers.get("retry-after"));
-  return Number.isFinite(header) && header > 0 ? Math.min(header * 1000, MAX_RATE_LIMIT_COOLDOWN_MS) : RATE_LIMIT_COOLDOWN_MS;
+function cooldownFor(response: Response, fallbackMs = RATE_LIMIT_COOLDOWN_MS): number {
+  const header = response.headers.get("retry-after");
+  if (!header) return fallbackMs;
+  const seconds = Number(header);
+  const retryAt = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : Date.parse(header);
+  const wait = retryAt - Date.now();
+  return Number.isFinite(wait) && wait > 0 ? Math.min(wait, MAX_RATE_LIMIT_COOLDOWN_MS) : fallbackMs;
 }
 
 export function createGrowwTransport(environment: NodeJS.ProcessEnv = process.env): GrowwTransport {
@@ -123,7 +128,7 @@ export function createGrowwTransport(environment: NodeJS.ProcessEnv = process.en
       if (!response.ok) {
         const message = `Groww token API ${response.status}: ${JSON.stringify(body).slice(0, 300)}`;
         if (response.status === 429) {
-          const cooldown = cooldownFor(response);
+          const cooldown = cooldownFor(response, TOKEN_RATE_LIMIT_COOLDOWN_MS);
           G.tokenCooldownUntil = Date.now() + cooldown; G.tokenCooldownMessage = `Groww token API rate limit: ${message}`;
           writeTokenFile(tokenFile, tokenCacheKey, { cooldownUntil: G.tokenCooldownUntil, message: G.tokenCooldownMessage });
           throw new RateLimitError(G.tokenCooldownMessage, cooldown);
@@ -170,7 +175,14 @@ export function createGrowwTransport(environment: NodeJS.ProcessEnv = process.en
         let response = await fetch(`${baseUrl}${path}`, requestOptions(bearer));
         if (response.status === 401 && apiKey && apiSecret) {
           token = undefined;
-          bearer = await accessToken(true);
+          try {
+            bearer = await accessToken(true);
+          } catch (error) {
+            if (error instanceof RateLimitError) {
+              throw new RateLimitError(`Groww rejected the current access token (HTTP 401); token refresh is rate-limited. ${error.message}`, error.retryAfterMs);
+            }
+            throw error;
+          }
           response = await fetch(`${baseUrl}${path}`, requestOptions(bearer));
         }
         const body = await response.json().catch(() => ({}));

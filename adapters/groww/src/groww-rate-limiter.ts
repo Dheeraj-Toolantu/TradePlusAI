@@ -3,8 +3,7 @@
  *
  * Groww throttles the whole account (roughly 10 req/s and 300 req/min for live data), and the
  * web app and the quote socket server run as two processes on the same key. Each process queues
- * its own calls under a per-process share of that budget so a burst never trips the broker's 429
- * cooldown, which would otherwise blank every panel for 30 s at a time.
+ * its calls under a conservative per-process share, leaving room for other endpoints and clients.
  */
 export class RateLimitError extends Error {
   constructor(message: string, readonly retryAfterMs: number) {
@@ -50,9 +49,9 @@ const positive = (value: string | undefined, fallback: number) => {
 
 const store = globalThis as typeof globalThis & { __tradepulseGrowwMarketLimiter?: RateLimiter };
 
-/** Shared limiter for this process. Defaults leave room for the second process on the same key. */
+/** Shared limiter for this process. Defaults leave room for other processes and account traffic. */
 export function growwMarketDataLimiter(environment: NodeJS.ProcessEnv = process.env): RateLimiter {
-  return (store.__tradepulseGrowwMarketLimiter ??= createRateLimiter(positive(environment.GROWW_MARKET_DATA_PER_SECOND, 4), positive(environment.GROWW_MARKET_DATA_PER_MINUTE, 140)));
+  return (store.__tradepulseGrowwMarketLimiter ??= createRateLimiter(positive(environment.GROWW_MARKET_DATA_PER_SECOND, 2), positive(environment.GROWW_MARKET_DATA_PER_MINUTE, 60)));
 }
 
 export const isMarketDataPath = (path: string) => /^\/v1\/(live-data|option-chain|historical)\//.test(path);

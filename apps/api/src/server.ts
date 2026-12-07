@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { createGrowwTransport } from "../../../adapters/groww/src/groww-adapter";
 import { createLtpFetcher } from "../../../adapters/groww/src/groww-ltp";
-import { QuoteHub, type FeedStatus, type QuoteTick } from "./quote-hub";
+import { DEFAULT_QUOTE_POLL_MS, MIN_QUOTE_POLL_MS, QuoteHub, type FeedStatus, type QuoteTick } from "./quote-hub";
 
 for (const filename of [path.resolve(process.cwd(), ".env.local"), path.resolve(process.cwd(), "../web/.env.local"), path.resolve(process.cwd(), "../../apps/web/.env.local")]) {
   if (!existsSync(filename)) continue;
@@ -18,7 +18,7 @@ for (const filename of [path.resolve(process.cwd(), ".env.local"), path.resolve(
 }
 
 const port = Number(process.env.API_PORT ?? 4000);
-const quotePollMs = Math.max(1000, Number(process.env.QUOTE_POLL_MS) || 1500);
+const quotePollMs = Math.max(MIN_QUOTE_POLL_MS, Number(process.env.QUOTE_POLL_MS) || DEFAULT_QUOTE_POLL_MS);
 const hub = new QuoteHub(createLtpFetcher(createGrowwTransport()), { intervalMs: quotePollMs });
 
 const server = createServer((_request, response) => {
