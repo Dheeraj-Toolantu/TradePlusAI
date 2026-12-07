@@ -25,7 +25,7 @@ Limits (refuse, never resize — set them so your chosen lots fit):
 | `LIVE_MAX_TRADES_PER_DAY` | 3 | |
 | `LIVE_MAX_OPEN_POSITIONS` | 1 | one live trade at a time |
 | `LIVE_MIN_REWARD_RISK` | 2 | after charges; a 1:2 VWAP-EMA plan usually nets below 2 — lower to 1.5 to trade it |
-| `LIVE_ENTRY_START` / `LIVE_ENTRY_END` | 09:35 / 14:45 | live entry window (IST) |
+| `LIVE_ENTRY_START` / `LIVE_ENTRY_END` | 09:30 / 15:30 | live entry window (IST) |
 | `LIVE_SQUARE_OFF` | 15:15 | every live position is closed by then |
 
 ## 2. Daily use
