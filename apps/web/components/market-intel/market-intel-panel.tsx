@@ -67,11 +67,6 @@ const compact = (value: number | null | undefined) => {
   return `${sign}${abs.toFixed(0)}`;
 };
 const tone = (signal: string | null | undefined) => (signal === "BULLISH" ? "gain" : signal === "BEARISH" ? "loss" : "warning");
-const activityTone = (side: "ce" | "pe", activity: string | null) => {
-  if (!activity || activity === "NEUTRAL") return "";
-  const bullish = side === "pe" ? ["SHORT_BUILDUP", "LONG_UNWINDING"] : ["SHORT_COVERING", "LONG_BUILDUP"];
-  return bullish.includes(activity) ? "gain" : "loss";
-};
 const readNumber = (key: string, fallback: number) => {
   try {
     const value = Number(window.localStorage.getItem(key));
@@ -131,13 +126,9 @@ function MarketIntelPanelView({ symbol, onSymbolChange, onUsePlan }: { symbol: s
   const verdict = intel?.verdict;
   const plan = intel?.trade_plan;
   const flow = intel?.options_flow;
-  const smc = intel?.smart_money;
   const vol = intel?.volatility;
   const tech = intel?.technicals;
   const gaugePosition = verdict ? ((verdict.score + 10) / 20) * 100 : 50;
-  const maxOiChange = Math.max(1, ...(flow?.strikes ?? []).flatMap((row) => [Math.abs(row.ce_oi_change ?? 0), Math.abs(row.pe_oi_change ?? 0)]));
-  const maxOi = Math.max(1, ...(flow?.strikes ?? []).flatMap((row) => [row.ce_oi ?? 0, row.pe_oi ?? 0]));
-  const baselineWait = flow?.available && flow.baseline_minutes === null ? Math.max(0, 4 - Math.floor((intel?.baseline_history_seconds ?? 0) / 60)) : null;
 
   return (
     <section className="mi-desk" aria-label="Beginner trade desk">
@@ -145,7 +136,7 @@ function MarketIntelPanelView({ symbol, onSymbolChange, onUsePlan }: { symbol: s
         <div>
           <span className="algo-kicker">BEGINNER TRADE DESK · INDEX OPTIONS</span>
           <h2>What is the market doing, and is there a trade?</h2>
-          <p>Trend, option writers, India VIX and smart-money price structure combined into one plain-English plan. Refreshes every 30 seconds.</p>
+          <p>Trend, option chain, India VIX and price structure combined into one plain-English plan. Refreshes every 30 seconds.</p>
         </div>
         <div className="mi-header-controls">
           <div className="mi-symbols" role="tablist" aria-label="Index">
@@ -238,86 +229,6 @@ function MarketIntelPanelView({ symbol, onSymbolChange, onUsePlan }: { symbol: s
               </div>
               {vol?.guidance && <p className="mi-note">{vol.guidance} <small>({vol.basis})</small></p>}
               <Learn>PCR above 1 means more puts than calls are open: put writers are defending lower levels (bullish). The strike with the most put OI is the market's support; the most call OI is resistance. India VIX is the market's expected annual volatility; divide by √252 to get the expected one-day move shown here.</Learn>
-            </article>
-          </div>
-
-          <article className="mi-card mi-flow">
-            <div className="algo-panel-head">
-              <div><span className="algo-kicker">OPTION WRITERS · 5-MINUTE OI CHANGE</span><h2 className={flow?.oi_direction_score ? (flow.oi_direction_score > 0 ? "gain" : "loss") : ""}>{flow?.oi_direction_label ?? "Option chain unavailable"}</h2></div>
-              <span>{flow?.baseline_minutes ? `vs ${flow.baseline_minutes} min ago` : baselineWait !== null ? `baseline ready in ~${baselineWait} min` : ""}</span>
-            </div>
-            {flow?.available ? (
-              <>
-                <div className="mi-writers">
-                  <span>Call writers adding at <b className="loss">{flow.call_writing.length ? flow.call_writing.map((item) => `${fmt(item.strike, 0)} (+${compact(item.oi_change)})`).join(", ") : "none"}</b></span>
-                  <span>Put writers adding at <b className="gain">{flow.put_writing.length ? flow.put_writing.map((item) => `${fmt(item.strike, 0)} (+${compact(item.oi_change)})`).join(", ") : "none"}</b></span>
-                  <span>Net 5m OI: CE <b>{signed(flow.ce_oi_change_5m === null ? null : flow.ce_oi_change_5m, 0)}</b> · PE <b>{signed(flow.pe_oi_change_5m === null ? null : flow.pe_oi_change_5m, 0)}</b></span>
-                </div>
-                <div className="mi-table-wrap">
-                  <table className="mi-oi-table">
-                    <thead><tr><th>CE activity</th><th>CE ΔOI 5m</th><th>CE OI</th><th>CE LTP</th><th>Strike</th><th>PE LTP</th><th>PE OI</th><th>PE ΔOI 5m</th><th>PE activity</th></tr></thead>
-                    <tbody>
-                      {flow.strikes.map((row) => (
-                        <tr key={row.strike} className={row.is_atm ? "mi-atm" : ""}>
-                          <td className={activityTone("ce", row.ce_activity)}>{row.ce_activity_text ?? "--"}</td>
-                          <td className={(row.ce_oi_change ?? 0) > 0 ? "loss" : (row.ce_oi_change ?? 0) < 0 ? "gain" : ""}><span className="mi-bar mi-bar-ce" style={{ width: `${Math.abs(row.ce_oi_change ?? 0) / maxOiChange * 100}%` }} />{row.ce_oi_change === null ? "--" : signed(row.ce_oi_change)}</td>
-                          <td><span className="mi-bar mi-bar-oi" style={{ width: `${(row.ce_oi ?? 0) / maxOi * 100}%` }} />{compact(row.ce_oi)}</td>
-                          <td>{fmt(row.ce_ltp)}<small className={(row.ce_ltp_change ?? 0) >= 0 ? "gain" : "loss"}>{row.ce_ltp_change === null ? "" : ` ${signed(row.ce_ltp_change, 2)}`}</small></td>
-                          <th>{fmt(row.strike, 0)}{row.is_atm ? <small> ATM</small> : null}</th>
-                          <td>{fmt(row.pe_ltp)}<small className={(row.pe_ltp_change ?? 0) >= 0 ? "gain" : "loss"}>{row.pe_ltp_change === null ? "" : ` ${signed(row.pe_ltp_change, 2)}`}</small></td>
-                          <td><span className="mi-bar mi-bar-oi" style={{ width: `${(row.pe_oi ?? 0) / maxOi * 100}%` }} />{compact(row.pe_oi)}</td>
-                          <td className={(row.pe_oi_change ?? 0) > 0 ? "gain" : (row.pe_oi_change ?? 0) < 0 ? "loss" : ""}><span className="mi-bar mi-bar-pe" style={{ width: `${Math.abs(row.pe_oi_change ?? 0) / maxOiChange * 100}%` }} />{row.pe_oi_change === null ? "--" : signed(row.pe_oi_change)}</td>
-                          <td className={activityTone("pe", row.pe_activity)}>{row.pe_activity_text ?? "--"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                <Learn>Writers (option sellers) are usually big institutions. OI up + premium down = fresh writing. Call writing at a strike means they bet price stays below it (resistance); put writing means they bet price stays above it (support). OI down + premium up = short covering: writers are running, so the level is likely to break. The 5-minute change is measured against a snapshot this server took about 5 minutes ago, so keep this page open for a few minutes after the open.</Learn>
-              </>
-            ) : <div className="algo-empty">{flow?.reason ?? "Option chain unavailable"}</div>}
-          </article>
-
-          <div className="mi-grid">
-            <article className="mi-card">
-              <div className="algo-panel-head"><div><span className="algo-kicker">SMART MONEY CONCEPTS · 5M</span><h2 className={tone(smc?.trend)}>Structure: {smc?.trend ?? "--"}{smc?.swing_sequence && smc.swing_sequence !== "INSUFFICIENT" ? ` (${smc.swing_sequence.replace("_", " / ")})` : ""}</h2></div></div>
-              {smc?.available ? (
-                <div className="mi-smc">
-                  <p>Last event: {smc.last_event ? <b className={tone(smc.last_event.direction)}>{smc.last_event.type} {smc.last_event.direction.toLowerCase()} at {fmt(smc.last_event.level)} ({new Date(smc.last_event.time).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false })})</b> : "no break of structure yet"}</p>
-                  {smc.dealing_range && (
-                    <div className="mi-range">
-                      <small>{smc.dealing_range.basis}: {fmt(smc.dealing_range.low)} – {fmt(smc.dealing_range.high)} · price is in <b className={smc.dealing_range.zone === "DISCOUNT" ? "gain" : smc.dealing_range.zone === "PREMIUM" ? "loss" : "warning"}>{smc.dealing_range.zone}</b></small>
-                      <div className="mi-range-bar"><span className="mi-range-discount" /><span className="mi-range-premium" /><i style={{ left: `${Math.min(100, Math.max(0, smc.dealing_range.position_pct))}%` }} /></div>
-                    </div>
-                  )}
-                  <div className="mi-zones">
-                    <div><b>Order blocks (active)</b>{smc.order_blocks.length ? smc.order_blocks.slice(0, 4).map((block) => <span key={`${block.time}-${block.bottom}`} className={tone(block.direction)}>{block.direction === "BULLISH" ? "▲" : "▼"} {fmt(block.bottom)} – {fmt(block.top)}{block.tested ? " (tested)" : ""}</span>) : <span>None active</span>}</div>
-                    <div><b>Liquidity pools</b>
-                      <span>PDH {fmt(smc.liquidity.previous_day_high)} · PDL {fmt(smc.liquidity.previous_day_low)}</span>
-                      <span>Today H {fmt(smc.liquidity.session_high)} · L {fmt(smc.liquidity.session_low)}</span>
-                      {smc.liquidity.equal_highs.map((level, index) => <span key={`eqh-${index}-${level.level}`} className="loss">Equal highs {fmt(level.level)} (buy stops)</span>)}
-                      {smc.liquidity.equal_lows.map((level, index) => <span key={`eql-${index}-${level.level}`} className="gain">Equal lows {fmt(level.level)} (sell stops)</span>)}
-                    </div>
-                    <div><b>Recent sweeps</b>{smc.sweeps.length ? smc.sweeps.map((sweep) => <span key={`${sweep.time}-${sweep.side}`} className={tone(sweep.bias)}>{sweep.side === "SELL_SIDE" ? "Lows swept → bullish" : "Highs swept → bearish"} at {fmt(sweep.level)} ({sweep.label})</span>) : <span>No stop-hunt in the last 30 min</span>}</div>
-                  </div>
-                  <Learn>Smart money leaves footprints. A Fair Value Gap is a fast move that skipped prices; price often returns to fill it, making it a good pullback entry. An Order Block is the last opposite candle before a big move: institutions' entry zone. Liquidity pools are obvious highs/lows where retail stop-losses sit; a sweep takes those stops and reverses. Buy in the discount (lower) half of the range and sell in the premium (upper) half.</Learn>
-                </div>
-              ) : <div className="algo-empty">{smc?.reason ?? "Not enough candles yet"}</div>}
-            </article>
-
-            <article className="mi-card">
-              <div className="algo-panel-head"><div><span className="algo-kicker">WHY THIS VERDICT</span><h2>Signal-by-signal breakdown</h2></div><span>score {signed(verdict.score, 1)}</span></div>
-              <ul className="mi-factors">
-                {verdict.factors.map((factor) => (
-                  <li key={factor.key}>
-                    <div><b>{factor.name}</b><span className={tone(factor.signal)}>{signed(factor.points, 1)} / {factor.max}</span></div>
-                    <div className="mi-factor-bar"><i className={factor.points >= 0 ? "pos" : "neg"} style={{ width: `${Math.abs(factor.points) / factor.max * 50}%` }} /></div>
-                    <small>{factor.detail}</small>
-                    <Learn>{factor.learn}</Learn>
-                  </li>
-                ))}
-              </ul>
-              {plan.reasons_against?.length ? <div className="mi-against"><b>Against this trade</b>{plan.reasons_against.slice(0, 5).map((reason) => <small key={reason}>{reason}</small>)}</div> : null}
             </article>
           </div>
           <p className="mi-disclaimer">Educational analytics, not investment advice. The desk is not a SEBI-registered adviser. Most retail option buyers lose money; practise in paper mode and never risk more than you can afford to lose.</p>
