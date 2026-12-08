@@ -15,7 +15,7 @@ import { journalSniper } from "../../../lib/sniper-journal";
 import { configurePdlBfRunner, runPdlBf } from "../../../lib/pdl-bf/runner";
 import { storedStrikeSamples } from "../../../lib/oi-strike-samples";
 import { readLiveConfig } from "../../../lib/live/config";
-import { liveAutoArm } from "../../../lib/live/auto-arm";
+import { liveAutoArm, lostLiveAutoArm } from "../../../lib/live/auto-arm";
 import { liveService } from "../../../lib/live/default-deps";
 import { isCommodity } from "../../../lib/underlyings";
 import { contractBySymbol, derivativesIn } from "../../../lib/underlying-catalog";
@@ -579,6 +579,10 @@ async function placeOnScalper(body: RecordValue, origin: string) {
   const liveConfig = readLiveConfig();
   const arm = liveConfig.enabled && liveConfig.autoEnabled ? liveAutoArm(Date.now()) : null;
   const liveArm = arm && arm.strategy === strategy ? arm : null;
+  // Armed earlier today but the server restarted since: this setup goes to PAPER. Say so on every result.
+  const lost = liveConfig.enabled && liveConfig.autoEnabled ? lostLiveAutoArm(Date.now()) : null;
+  const liveArmLost = lost && lost.strategy === strategy ? `Live auto-trading was armed for ${lost.strategy} (${lost.lots} lot(s)) at ${lost.armedAt} but the server restarted since: this setup went to PAPER. Re-arm with your PIN to trade live.` : undefined;
+  if (liveArmLost) console.warn(`[live] ${liveArmLost}`);
   const analysis = await runEngine(underlying, "groww", origin, strategy, await operationalEvidence(underlying, brokerHealthy, safety), liveArm ? {
     riskReward: rrOf(body.riskReward), maxLossPerTrade: liveConfig.limits.maxDailyLoss, maxLots: liveArm.lots,
     ...(sniper ? { sniperLots: liveArm.lots, sniperSizing: "FIXED_LOTS", sniperSetups: ScalperBook.settings(settings).sniperSetups, sniperEntryRule: ScalperBook.settings(settings).sniperEntryRule } : {}),
@@ -627,7 +631,7 @@ async function placeOnScalper(body: RecordValue, origin: string) {
     const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason, ruleLimits: SNIPER_LIMITS });
     if (result.placed) ensureScalperMonitor(origin);
     void journalSniper({ underlying, origin: String(body.origin ?? "MANUAL"), analysis, placed: Boolean(result.placed), reasons: result.placed ? [] : [String((result as { error?: string }).error ?? "refused")], position: (result as { position?: unknown }).position });
-    return NextResponse.json({ ...result, setup, strategy: SNIPER }, { status: result.placed ? 200 : 409 });
+    return NextResponse.json({ ...result, setup, strategy: SNIPER, liveArmLost }, { status: result.placed ? 200 : 409 });
   }
   const plan: ScalperPlan = {
     kind: "SCALP", side: setup.contract.type,
@@ -645,7 +649,7 @@ async function placeOnScalper(body: RecordValue, origin: string) {
   const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason });
   // Exits are managed on the server from here on, whether or not a browser stays open.
   if (result.placed) ensureScalperMonitor(origin);
-  return NextResponse.json({ ...result, setup }, { status: result.placed ? 200 : 409 });
+  return NextResponse.json({ ...result, setup, liveArmLost }, { status: result.placed ? 200 : 409 });
 }
 
 type SniperSetup = ScalpSetup & {

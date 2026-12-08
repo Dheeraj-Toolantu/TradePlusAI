@@ -44,12 +44,17 @@ export async function POST(request: Request) {
       case "disarm_auto": {
         return NextResponse.json(service.disarmAuto());
       }
+      case "adopt": {
+        // Track a Groww position the app is not tracking: places a Groww SL-M stop and hands it to the monitor. PIN required.
+        const result = await service.adopt({ symbol: body.symbol, stopLoss: body.stopLoss, target: body.target, pin: body.pin });
+        return NextResponse.json(result, { status: result.status });
+      }
       case "mark_closed": {
         const result = await service.markClosed(String(body.orderId ?? ""), Number(body.exitPrice), body.pin);
         return NextResponse.json(result, { status: result.status });
       }
       default:
-        return NextResponse.json({ error: "action must be preview, confirm, exit, modify, arm_auto, disarm_auto or mark_closed" }, { status: 400 });
+        return NextResponse.json({ error: "action must be preview, confirm, exit, modify, adopt, arm_auto, disarm_auto or mark_closed" }, { status: 400 });
     }
   } catch (error) {
     return NextResponse.json({ ok: false, error: error instanceof Error ? error.message : "Live order request failed" }, { status: 500 });

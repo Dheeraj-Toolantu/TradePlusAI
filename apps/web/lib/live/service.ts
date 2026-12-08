@@ -4,7 +4,7 @@ import type { GrowwInstrument } from "../../../../adapters/groww/src/groww-instr
 import type { OrderRecord } from "../firestore-orders";
 import { confirmSecret, istClock, pinMatches, readLiveConfig, type LiveConfig } from "./config";
 import { consumeNonce, issueToken, verifyToken, type LiveTicket } from "./confirm-token";
-import { AUTO_STRATEGIES, claimLiveSetup, liveAutoArm, setLiveAutoArm, type AutoStrategy } from "./auto-arm";
+import { AUTO_STRATEGIES, claimLiveSetup, liveAutoArm, lostLiveAutoArm, setLiveAutoArm, type AutoStrategy } from "./auto-arm";
 import { moneyTrailError, moneyTrailPrices, sniperTrail, type MoneyTrailConfig, type TrailStageName } from "../../../../services/paper-trading/src/scalper-trail";
 
 // Real-money order lifecycle (manual confirmation per order, app-managed exits):
@@ -55,6 +55,13 @@ const EXIT_FILL_TIMEOUT_MS = 5_000;
 const POLL_MS = 700;
 const MONITOR_MS = 2_000;
 const RECONCILE_EVERY_TICKS = 15;
+/** After cancelling an unfilled order: status checks until Groww reports a final state (fill or cancel). */
+const SETTLE_CHECKS = 6;
+/** Groww positions shown in the Live tab are re-read at most this often (the page polls status). */
+const BROKER_POSITIONS_TTL_MS = 10_000;
+
+/** A Groww position the app is not tracking (opened in the Groww app, or an entry whose fill was missed). */
+export type UntrackedPosition = { symbol: string; quantity: number; averagePrice: number };
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const tickUp = (value: number, tick: number) => round2(Math.ceil(value / tick - 1e-9) * tick);
@@ -139,6 +146,7 @@ type MonitorState = { timer: ReturnType<typeof setInterval> | null; ticks: numbe
 const monitorGlobal = globalThis as typeof globalThis & { __tradepulseLiveMonitor?: MonitorState };
 const stopBreaches = new Map<string, number>();
 const monitor = (monitorGlobal.__tradepulseLiveMonitor ??= { timer: null, ticks: 0, lastTickAt: null, lastError: null, exiting: new Set(), positions: new Map(), hydrated: false, busy: false });
+const brokerPositionsCache: { at: number; positions: Array<{ symbol: string; quantity: number; averagePrice: number }>; error: string | null } = { at: 0, positions: [], error: null };
 
 export class LiveTradingService {
   constructor(private readonly deps: LiveDeps) {}
@@ -269,6 +277,8 @@ export class LiveTradingService {
   }
 
   private async execute(ticket: LiveTicket, how: { strategy: string; label: string; multiples?: { stop: number; target: number }; setupId?: string; partialMultiple?: number; trailRule?: "SNIPER"; moneyTrail?: MoneyTrailConfig }) {
+    // The Groww position in this contract before the entry: a fill the order status misses still shows here.
+    const before = await this.brokerQuantity(ticket.symbol);
     const reference = referenceId();
     const placed = await this.deps.broker.placeOrder({ referenceId: reference, symbol: ticket.symbol, quantity: ticket.quantity, side: "BUY", orderType: "LIMIT", price: ticket.limitPrice, exchange: ticket.exchange, segment: "FNO", product: "MIS" });
     const createdAt = new Date(this.deps.now()).toISOString();
@@ -283,8 +293,23 @@ export class LiveTradingService {
     }
     const fill = await this.awaitFill(reference, placed.value.brokerOrderId, ticket.quantity, ENTRY_FILL_TIMEOUT_MS);
     if (fill.filled <= 0) {
-      await this.deps.store.save({ ...base, brokerOrderId: placed.value.brokerOrderId, exitReason: "NOT_FILLED", exitError: fill.note });
-      return { ok: false as const, status: 408, error: `Entry not filled within ${ENTRY_FILL_TIMEOUT_MS / 1000}s at ₹${ticket.limitPrice}; the order was cancelled. ${fill.note}`.trim() };
+      // The order status said nothing filled. Groww's positions are the final word: an order that filled
+      // while it was being cancelled (or whose status could not be read) is a real position and must be
+      // tracked and protected, never written off as "not filled".
+      const after = await this.brokerQuantity(ticket.symbol);
+      const gained = before !== null && after !== null ? after - before : 0;
+      if (gained > 0) {
+        fill.filled = Math.min(gained, ticket.quantity);
+        fill.note = `Filled ${fill.filled} qty while the entry was being cancelled (confirmed from Groww positions)`;
+      } else if (!fill.settled || before === null || after === null) {
+        const warning = `Entry fill could not be confirmed: Groww did not report a final order state${after === null ? " and positions could not be read" : ""}. Check the Groww app; an untracked position appears under Live positions.`;
+        await this.deps.store.save({ ...base, brokerOrderId: placed.value.brokerOrderId, exitReason: "FILL_UNCONFIRMED", exitError: `${warning} ${fill.note}`.trim() });
+        brokerPositionsCache.at = 0;
+        return { ok: false as const, status: 408, error: warning };
+      } else {
+        await this.deps.store.save({ ...base, brokerOrderId: placed.value.brokerOrderId, exitReason: "NOT_FILLED", exitError: fill.note });
+        return { ok: false as const, status: 408, error: `Entry not filled within ${ENTRY_FILL_TIMEOUT_MS / 1000}s at ₹${ticket.limitPrice}; the order was cancelled. ${fill.note}`.trim() };
+      }
     }
     const entry = fill.averagePrice ?? ticket.limitPrice;
     // Premium-multiple plans (NIFTY Sniper): the stop and target come from the ACTUAL average fill.
@@ -327,13 +352,93 @@ export class LiveTradingService {
       filled = status.value.filledQuantity;
       averagePrice = status.value.averageFillPrice ?? averagePrice;
       const state = status.value.status.toUpperCase();
-      if (FILLED.has(state) || filled >= quantity) return { filled: Math.min(filled, quantity), averagePrice, note };
-      if (DEAD.has(state)) return { filled, averagePrice, note: `Order ${state.toLowerCase()}` };
+      if (FILLED.has(state) || filled >= quantity) return { filled: Math.min(filled, quantity), averagePrice, note, settled: true };
+      if (DEAD.has(state)) return { filled, averagePrice, note: `Order ${state.toLowerCase()}`, settled: true };
     }
-    await this.deps.broker.cancelOrder(brokerOrderId);
-    const final = await this.deps.broker.getOrderStatus(reference);
-    if ("value" in final) { filled = final.value.filledQuantity; averagePrice = final.value.averageFillPrice ?? averagePrice; }
-    return { filled: Math.min(filled, quantity), averagePrice, note: note || "Unfilled remainder cancelled" };
+    const cancel = await this.deps.broker.cancelOrder(brokerOrderId);
+    if ("error" in cancel) note = `Cancel failed: ${cancel.error.message}`;
+    // The order can fill while it is being cancelled: read the status until Groww reports a final
+    // state, so a late fill is never mistaken for "not filled".
+    for (let check = 0; check < SETTLE_CHECKS; check += 1) {
+      const final = await this.deps.broker.getOrderStatus(reference);
+      if ("value" in final) {
+        filled = Math.max(filled, final.value.filledQuantity);
+        averagePrice = final.value.averageFillPrice ?? averagePrice;
+        const state = final.value.status.toUpperCase();
+        if (FILLED.has(state) || filled >= quantity) return { filled: Math.min(filled, quantity), averagePrice, note, settled: true };
+        if (DEAD.has(state)) return { filled: Math.min(filled, quantity), averagePrice, note: note || "Unfilled remainder cancelled", settled: true };
+      } else note = final.error.message;
+      await this.deps.sleep(POLL_MS);
+    }
+    return { filled: Math.min(filled, quantity), averagePrice, note: note || "Order state not confirmed after cancelling", settled: false };
+  }
+
+  /** Net Groww quantity in one contract, or null when positions cannot be read. */
+  private async brokerQuantity(symbol: string): Promise<number | null> {
+    const positions = await this.deps.broker.getPositions().catch(() => null);
+    if (!positions || "error" in positions) return null;
+    return positions.value.filter((position) => position.symbol === symbol).reduce((sum, position) => sum + Number(position.quantity || 0), 0);
+  }
+
+  /** Open Groww positions the app is not tracking (cached briefly: the page polls status every few seconds). */
+  async untrackedPositions(): Promise<{ positions: UntrackedPosition[]; error: string | null }> {
+    const now = this.deps.now();
+    if (now - brokerPositionsCache.at > BROKER_POSITIONS_TTL_MS) {
+      const result = await this.deps.broker.getPositions().catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : "Groww positions unavailable" } }));
+      brokerPositionsCache.at = now;
+      if ("error" in result) brokerPositionsCache.error = result.error.message;
+      else { brokerPositionsCache.positions = result.value; brokerPositionsCache.error = null; }
+    }
+    const tracked = new Map<string, number>();
+    for (const order of monitor.positions.values()) if (isOpen(order)) tracked.set(order.symbol, (tracked.get(order.symbol) ?? 0) + order.quantity);
+    const net = new Map<string, { quantity: number; averagePrice: number }>();
+    for (const position of brokerPositionsCache.positions) {
+      const current = net.get(position.symbol) ?? { quantity: 0, averagePrice: 0 };
+      net.set(position.symbol, { quantity: current.quantity + Number(position.quantity || 0), averagePrice: Number(position.averagePrice) || current.averagePrice });
+    }
+    const positions: UntrackedPosition[] = [];
+    for (const [symbol, position] of net) {
+      const extra = position.quantity - (tracked.get(symbol) ?? 0);
+      if (position.quantity !== 0 && extra !== 0) positions.push({ symbol, quantity: extra, averagePrice: round2(position.averagePrice) });
+    }
+    return { positions, error: brokerPositionsCache.error };
+  }
+
+  /**
+   * Track a long Groww position the app was not tracking (PIN required): it gets a Groww SL-M stop at
+   * `stopLoss`, the app's target, trailing and 15:15 square-off, and the Exit / Modify buttons.
+   */
+  async adopt(input: { symbol: unknown; stopLoss: unknown; target: unknown; pin: unknown }) {
+    if (!pinMatches(input.pin, this.deps.env)) return { ok: false as const, status: 401, error: "Incorrect trading PIN" };
+    await this.hydrate();
+    const symbol = String(input.symbol ?? "");
+    brokerPositionsCache.at = 0;
+    const untracked = (await this.untrackedPositions()).positions.find((position) => position.symbol === symbol);
+    if (!untracked) return { ok: false as const, status: 404, error: `Groww shows no untracked position in ${symbol}` };
+    if (!(untracked.quantity > 0)) return { ok: false as const, status: 422, error: `${symbol} is a short position (${untracked.quantity} qty); close it in the Groww app` };
+    const instrument = await this.deps.instrument(symbol);
+    const exchange = instrument?.exchange === "BSE" ? "BSE" : "NSE";
+    const tick = Number(instrument?.tickSize) > 0 ? Number(instrument?.tickSize) : 0.05;
+    const ltp = await this.deps.ltp(symbol, exchange).catch(() => null);
+    if (!ltp) return { ok: false as const, status: 503, error: "No live quote; try again" };
+    const stop = tickDown(Number(input.stopLoss), tick);
+    const target = tickUp(Number(input.target), tick);
+    if (!(stop > 0 && stop < ltp)) return { ok: false as const, status: 422, error: `The stop-loss ₹${stop} must be above 0 and below the live premium ₹${ltp}` };
+    if (!(target > ltp)) return { ok: false as const, status: 422, error: `The target ₹${target} must be above the live premium ₹${ltp}` };
+    const entry = untracked.averagePrice > 0 ? untracked.averagePrice : ltp;
+    const createdAt = new Date(this.deps.now()).toISOString();
+    const order: OrderRecord = {
+      id: `live-adopt-${referenceId()}`, symbol, growwSymbol: symbol, expiry: instrument?.expiryDate, strike: instrument?.strikePrice, underlying: instrument?.underlyingSymbol, exchange,
+      strategy: "LIVE_ADOPTED", strategyName: "Live · tracked from Groww", side: "BUY", quantity: untracked.quantity, lotSize: Number(instrument?.lotSize) || undefined, price: entry,
+      target, stopLoss: stop, initialStopLoss: stop, status: "OPEN", mode: "ALGO_LIVE", source: "Groww position adopted by the trader", createdAt,
+      highWaterMark: Math.max(entry, ltp), currentPrice: ltp, pnl: round2((ltp - entry) * untracked.quantity), pnlPercent: round2((ltp - entry) / entry * 100), quoteSource: "Groww live quote",
+    } as OrderRecord;
+    const placed = await this.placeProtectiveStop(order, stop);
+    if (!placed.ok) return { ok: false as const, status: 502, error: `Groww rejected the stop-loss: ${placed.error}. The position is NOT tracked; set a stop in the Groww app.` };
+    monitor.positions.set(order.id, order);
+    this.ensureMonitor();
+    await this.deps.store.save(order);
+    return { ok: true as const, status: 200, order };
   }
 
   // ---- broker-side protective stop (SL-M at Groww) ---------------------------------------
@@ -672,15 +777,19 @@ export class LiveTradingService {
     const config = this.config();
     const state = await this.state();
     const arm = liveAutoArm(this.deps.now());
+    const untracked = config.enabled ? await this.untrackedPositions() : { positions: [], error: null };
     return {
       enabled: config.enabled,
       disabledReasons: config.disabledReasons,
-      auto: { serverEnabled: config.enabled && config.autoEnabled, armed: arm, maxLotsPerOrder: config.limits.maxLotsPerOrder },
+      // lostArm: armed earlier today, but the server restarted since; auto setups are going to paper until re-armed.
+      auto: { serverEnabled: config.enabled && config.autoEnabled, armed: arm, lostArm: config.enabled && config.autoEnabled ? lostLiveAutoArm(this.deps.now()) : null, maxLotsPerOrder: config.limits.maxLotsPerOrder },
       limits: config.limits,
       entryWindow: config.entryWindow,
       squareOffMinute: config.squareOffMinute,
       today: { date: state.date, tradesToday: state.tradesToday, realizedPnl: state.realizedPnl, openRisk: state.openRisk, lossBudgetLeft: round2(config.limits.maxDailyLoss - Math.max(-state.realizedPnl, 0) - state.openRisk) },
       positions: Array.from(monitor.positions.values()),
+      untrackedPositions: untracked.positions,
+      brokerPositionsError: untracked.error,
       monitor: { running: Boolean(monitor.timer), lastTickAt: monitor.lastTickAt, lastError: monitor.lastError },
     };
   }
@@ -690,4 +799,5 @@ export class LiveTradingService {
 export function resetLiveMonitor() {
   if (monitor.timer) clearInterval(monitor.timer);
   Object.assign(monitor, { timer: null, ticks: 0, lastTickAt: null, lastError: null, exiting: new Set(), positions: new Map(), hydrated: false, busy: false });
+  Object.assign(brokerPositionsCache, { at: 0, positions: [], error: null });
 }
