@@ -6,7 +6,7 @@ import { journalEntryOnFill, journalExitUpdate, journalScaledExit, performanceSt
 import { onScalperExit, valueOption, type PositionView, type ScalperContract, type ScalperPlan } from "../../../../services/paper-trading/src/smart-scalper";
 import { readSafeModeState } from "../../../../services/execution/src/safe-mode";
 import { readLiveConfig } from "../live/config";
-import { liveAutoArm } from "../live/auto-arm";
+import { liveAutoArm, lostLiveAutoArm } from "../live/auto-arm";
 import { liveService } from "../live/default-deps";
 import type { AutoPlaceInput } from "../live/service";
 import { getScalper } from "../scalper-instance";
@@ -43,6 +43,8 @@ export type PdlBfDeps = {
    * or null for paper. Only trade 1 (5-minute confirmation) goes live; trade 2 stays on paper.
    */
   liveArm?(): { lots: number } | null;
+  /** Armed for PDL-BF earlier today but lost on a server restart (trades go to paper until re-armed), else null. */
+  lostLiveArm?(): { lots: number; armedAt: string } | null;
   /** Sends a live trade-1 order to Groww through the live service (its own limits accept or refuse it). */
   placeLive?(input: AutoPlaceInput): Promise<LivePlaceResult>;
 };
@@ -119,6 +121,11 @@ function defaultDeps(): PdlBfDeps {
       const live = readLiveConfig();
       const arm = live.enabled && live.autoEnabled ? liveAutoArm(Date.now()) : null;
       return arm && arm.strategy === "PDL_BF" ? { lots: arm.lots } : null;
+    },
+    lostLiveArm: () => {
+      const live = readLiveConfig();
+      const lost = live.enabled && live.autoEnabled ? lostLiveAutoArm(Date.now()) : null;
+      return lost && lost.strategy === "PDL_BF" ? { lots: lost.lots, armedAt: lost.armedAt } : null;
     },
     placeLive: async (input) => {
       const result = await liveService().autoPlace(input);
@@ -243,6 +250,12 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   rollDay(now);
   const config = state.config;
   state.lastScanAt.set(underlying, now);
+  // A restart dropped today's live arming: PDL-BF trades go to paper until re-armed. Never silently.
+  const lostArm = options.place && deps().placeLive && !deps().liveArm?.() ? deps().lostLiveArm?.() ?? null : null;
+  if (lostArm && state.lastStates.get(`live-arm-lost:${state.date}`) !== "1") {
+    state.lastStates.set(`live-arm-lost:${state.date}`, "1");
+    alert({ level: "HIGH", type: "LIVE_ARM_LOST", underlying, text: `Live auto-trading was armed for PDL-BF (${lostArm.lots} lot(s)) at ${lostArm.armedAt}, but the server restarted since: PDL-BF trades are going to PAPER. Re-arm with your PIN under Live positions to trade live.` });
+  }
   const chain = await deps().chain(underlying).catch(() => null);
   const healthy = Boolean(chain && now - chain.updatedAt <= config.maxQuoteAgeSeconds * 1000 && chain.contracts.length);
   const wasHealthy = state.dataHealthy.get(underlying);

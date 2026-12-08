@@ -76,8 +76,9 @@ type OptionCandidate = { symbol: string; contract: "CALL" | "PUT"; expiry: strin
 type Contract = { symbol: string; growwSymbol: string; type: "CE" | "PE"; expiry?: string; strike?: number; lotSize: number; tickSize?: number; freezeQuantity?: number; active?: boolean };
 type SearchResult = Contract & { exchange?: string };
 type RiskReward = "1:1" | "1:2";
-type LiveAuto = { serverEnabled: boolean; armed: { strategy: string; lots: number; armedAt: string; date: string } | null; maxLotsPerOrder: number };
-type LiveStatus = { enabled: boolean; disabledReasons: string[]; auto?: LiveAuto; limits?: { maxDailyLoss: number; maxTradesPerDay: number; maxLotsPerOrder: number; maxOrderValue: number; maxOpenPositions: number; minRewardRisk: number }; today?: { tradesToday: number; realizedPnl: number; openRisk: number; lossBudgetLeft: number }; positions: Order[]; monitor?: { running: boolean; lastTickAt: string | null; lastError: string | null } };
+type LiveAuto = { serverEnabled: boolean; armed: { strategy: string; lots: number; armedAt: string; date: string } | null; lostArm?: { strategy: string; lots: number; armedAt: string; date: string } | null; maxLotsPerOrder: number };
+type UntrackedPosition = { symbol: string; quantity: number; averagePrice: number };
+type LiveStatus = { enabled: boolean; disabledReasons: string[]; auto?: LiveAuto; limits?: { maxDailyLoss: number; maxTradesPerDay: number; maxLotsPerOrder: number; maxOrderValue: number; maxOpenPositions: number; minRewardRisk: number }; today?: { tradesToday: number; realizedPnl: number; openRisk: number; lossBudgetLeft: number }; positions: Order[]; untrackedPositions?: UntrackedPosition[]; brokerPositionsError?: string | null; monitor?: { running: boolean; lastTickAt: string | null; lastError: string | null } };
 type Tab = "LIVE" | "PAPER" | "HISTORY" | "LOGS";
 type Log = { time: string; text: string; type: "entry" | "exit" | "info" };
 
@@ -533,6 +534,22 @@ export default function ExecutionPage() {
     } finally { setBusy(false); }
   }
 
+  /** Start tracking a Groww position the app was not tracking: a Groww SL-M stop, target, trail and square-off. */
+  async function adoptLive(position: UntrackedPosition) {
+    const stopLoss = Number(window.prompt(`Stop-loss for ${position.symbol} (${position.quantity} qty, avg ₹${money(position.averagePrice)})? A Groww SL-M order is placed at this price.`) ?? "");
+    if (!(stopLoss > 0)) return;
+    const target = Number(window.prompt(`Target for ${position.symbol}?`) ?? "");
+    if (!(target > 0)) return;
+    setBusy(true);
+    try {
+      const response = await fetch("/api/live-orders", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "adopt", symbol: position.symbol, stopLoss, target, pin: livePin }) });
+      const data = await response.json().catch(() => ({}));
+      setMessage(response.ok ? `Live ${position.symbol} is now tracked · SL ₹${money(data.order?.stopLoss)} at Groww · T ₹${money(data.order?.target)}` : data.error ?? "Could not track the position");
+      if (response.ok) log(`LIVE tracking ${position.symbol}`, "info");
+      await refreshLive();
+    } finally { setBusy(false); }
+  }
+
   async function search() {
     const value = query.trim().toUpperCase();
     if (value.length < 2) return;
@@ -805,6 +822,7 @@ export default function ExecutionPage() {
   const pinnedElsewhere = useMemo(() => { const open = scalperPositions.find((position) => position.underlying !== symbol); return open ? { underlying: open.underlying, label: open.label } : null; }, [scalperPositions, symbol]);
   const paperPnl = openPaper.reduce((sum, order) => sum + (order.pnl ?? 0), 0) + scalperPositions.reduce((sum, position) => sum + position.pnl, 0);
   const livePositions = live?.positions ?? [];
+  const untrackedPositions = live?.untrackedPositions ?? [];
   const livePnl = livePositions.reduce((sum, order) => sum + (order.pnl ?? 0), 0);
   const sessionLabel: string = !analysis?.session ? "--" : !analysis.session.market_open ? "MARKET CLOSED" : analysis.session.entry_permitted ? "ENTRY WINDOW" : analysis.session.window.replaceAll("_", " ");
   sessionLabelRef.current = sessionLabel;
@@ -1025,7 +1043,7 @@ export default function ExecutionPage() {
 
         <article className="mi-card exec-orders">
           <div className="exec-tabs" role="tablist">
-            {([["LIVE", `Live positions (${livePositions.length})`], ["PAPER", `Paper positions (${openPaper.length + scalperPositions.length})`], ["HISTORY", `History (${history.length})`], ["LOGS", `Logs (${logs.length})`]] as Array<[Tab, string]>).map(([key, text]) => <button key={key} type="button" role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => setTab(key)}>{text}</button>)}
+            {([["LIVE", `Live positions (${livePositions.length + untrackedPositions.length})${untrackedPositions.length ? " ⚠" : ""}`], ["PAPER", `Paper positions (${openPaper.length + scalperPositions.length})`], ["HISTORY", `History (${history.length})`], ["LOGS", `Logs (${logs.length})`]] as Array<[Tab, string]>).map(([key, text]) => <button key={key} type="button" role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => setTab(key)}>{text}</button>)}
             <strong className={(tab === "LIVE" ? livePnl : paperPnl) >= 0 ? "gain" : "loss"}>Unrealised {tab === "LIVE" ? "live" : "paper"} ₹{money(tab === "LIVE" ? livePnl : paperPnl)}</strong>
           </div>
 
@@ -1046,10 +1064,23 @@ export default function ExecutionPage() {
                 ) : null}
               </div>
               {live?.today && <div className="mi-risk-row"><span>Trades today <b>{live.today.tradesToday}/{live.limits?.maxTradesPerDay}</b></span><span>Realised <b className={live.today.realizedPnl >= 0 ? "gain" : "loss"}>₹{money(live.today.realizedPnl)}</b></span><span>Open risk <b>₹{money(live.today.openRisk)}</b></span><span>Loss budget left <b>₹{money(live.today.lossBudgetLeft)}</b></span><span>Monitor <b className={live.monitor?.running ? "gain" : ""}>{live.monitor?.running ? "running" : "idle"}</b></span></div>}
+              {live?.auto?.lostArm && <p className="loss mi-note" role="alert"><b>Live auto-trading was disarmed by a server restart.</b> It was armed for {live.auto.lostArm.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : live.auto.lostArm.strategy === "PDL_BF" ? "PDL-BF" : "VWAP-EMA"} ({live.auto.lostArm.lots} lot(s)) at {new Date(live.auto.lostArm.armedAt).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false })} IST; confirmed setups are going to PAPER until you re-arm with your PIN.</p>}
               {live?.monitor?.lastError && <p className="loss mi-note">Monitor error: {live.monitor.lastError}</p>}
+              {live?.brokerPositionsError && <p className="warning mi-note">Groww positions could not be read ({live.brokerPositionsError}); positions opened outside the app may not be shown.</p>}
+              {untrackedPositions.length ? (
+                <>
+                  <p className="loss mi-note" role="alert"><b>Groww shows {untrackedPositions.length} position(s) the app is not tracking</b>: no app stop, target or 15:15 square-off. Check the Groww app has a stop-loss, or track it here (places a Groww SL-M stop).</p>
+                  <table className="exec-table"><thead><tr><th>Contract (Groww)</th><th>Qty</th><th>Avg price</th><th /></tr></thead><tbody>
+                    {untrackedPositions.map((position) => <tr key={position.symbol} className="warning">
+                      <td><b>{position.symbol}</b><small> untracked</small></td><td>{position.quantity}</td><td>₹{money(position.averagePrice)}</td>
+                      <td>{position.quantity > 0 ? <button type="button" className="algo-exit" disabled={busy || livePin.length < 6} onClick={() => void adoptLive(position)}>Track (set SL / target)</button> : <small>short: close it in the Groww app</small>}</td>
+                    </tr>)}
+                  </tbody></table>
+                </>
+              ) : null}
+              {livePositions.length || untrackedPositions.length ? <label className="exec-pin">Trading PIN for manual actions<input type="password" inputMode="numeric" autoComplete="off" value={livePin} onChange={(event) => setLivePin(event.target.value)} /></label> : null}
               {livePositions.length ? (
                 <>
-                  <label className="exec-pin">Trading PIN for manual actions<input type="password" inputMode="numeric" autoComplete="off" value={livePin} onChange={(event) => setLivePin(event.target.value)} /></label>
                   <table className="exec-table"><thead><tr><th>Contract</th><th>Qty</th><th>Entry</th><th>LTP</th><th>Stop</th><th>Target</th><th>P&amp;L</th><th /></tr></thead><tbody>
                     {livePositions.map((order) => <tr key={order.id}>
                       <td><b>{order.symbol}</b>{order.reconcileWarning && <small className="warning"> ⚠ {order.reconcileWarning}</small>}{order.exitError && <small className="loss"> {order.exitError}</small>}</td>
@@ -1060,7 +1091,7 @@ export default function ExecutionPage() {
                     </tr>)}
                   </tbody></table>
                 </>
-              ) : <div className="algo-empty">No open live positions.</div>}
+              ) : untrackedPositions.length ? null : <div className="algo-empty">No open live positions.</div>}
             </>
           )}
 

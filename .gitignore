@@ -18,3 +18,6 @@ Thumbs.db
 *.tmp
 # day-trader skill workspace (budget, positions, state, SEC contact): local only
 /trader/
+# live auto-arm marker (survives a restart so the app can warn it was lost)
+/.tradepulse/
+/apps/web/.tradepulse/

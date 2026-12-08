@@ -3,13 +3,13 @@ import type { BrokerOrderRequest } from "../../packages/broker-contracts/src/bro
 import type { GrowwInstrument } from "../../adapters/groww/src/groww-instruments";
 import type { OrderRecord } from "../../apps/web/lib/firestore-orders";
 import { LiveTradingService, estimateCharges, netRewardTarget, resetLiveMonitor, type LiveDeps } from "../../apps/web/lib/live/service";
-import { resetLiveAutoArm } from "../../apps/web/lib/live/auto-arm";
+import { lostLiveAutoArm, resetLiveAutoArm, simulateRestartForTests } from "../../apps/web/lib/live/auto-arm";
 
 const MONDAY_1030_IST = Date.parse("2026-09-28T05:00:00Z");
 const ENABLED_ENV = { EXECUTION_MODE: "ALGO_LIVE", LIVE_EXECUTION_ENABLED: "true", LIVE_COMPLIANCE_APPROVED: "true", LIVE_TRADING_CONFIRMATION: "true", GROWW_ACCESS_TOKEN: "test-token", LIVE_TRADING_PIN: "482913", LIVE_CONFIRM_SECRET: "unit-test-secret-0123456789", LIVE_MAX_DAILY_LOSS: "5000", LIVE_MAX_LOTS_PER_ORDER: "2", LIVE_MAX_ORDER_VALUE: "50000" };
 const instrument: GrowwInstrument = { exchange: "NSE", exchangeToken: "1", tradingSymbol: "NIFTY26SEP25100CE", growwSymbol: "NSE-NIFTY-25100-CE", instrumentType: "CE", segment: "FNO", underlyingSymbol: "NIFTY", expiryDate: "2026-09-30", strikePrice: 25100, lotSize: 65, tickSize: 0.05, freezeQuantity: 1755, isReserved: false, buyAllowed: true };
 
-type Harness = { deps: LiveDeps; orders: BrokerOrderRequest[]; saved: Map<string, OrderRecord>; setLtp(value: number | null): void; setClock(ms: number): void; fillMode: "fill" | "none"; rejectStops: boolean; cancels: string[]; brokerPositions: Array<{ symbol: string; quantity: number; averagePrice: number }>; triggerStops(price: number): void; stopOrders(): BrokerOrderRequest[] };
+type Harness = { deps: LiveDeps; orders: BrokerOrderRequest[]; saved: Map<string, OrderRecord>; setLtp(value: number | null): void; setClock(ms: number): void; fillMode: "fill" | "none" | "late"; statusFails: boolean; rejectStops: boolean; cancels: string[]; brokerPositions: Array<{ symbol: string; quantity: number; averagePrice: number }>; triggerStops(price: number): void; stopOrders(): BrokerOrderRequest[] };
 
 function harness(env: Record<string, string> = ENABLED_ENV): Harness {
   let clock = MONDAY_1030_IST;
@@ -18,7 +18,7 @@ function harness(env: Record<string, string> = ENABLED_ENV): Harness {
   const saved = new Map<string, OrderRecord>();
   const statuses = new Map<string, { request: BrokerOrderRequest; state: "OPEN" | "FILLED" | "CANCELLED"; fillPrice?: number }>();
   const h: Harness = {
-    orders, saved, cancels: [], brokerPositions: [], fillMode: "fill", rejectStops: false,
+    orders, saved, cancels: [], brokerPositions: [], fillMode: "fill", statusFails: false, rejectStops: false,
     setLtp: (value) => { ltp = value; },
     setClock: (ms) => { clock = ms; },
     triggerStops: (price) => { for (const entry of statuses.values()) if (entry.request.orderType === "SL_M" && entry.state === "OPEN") Object.assign(entry, { state: "FILLED", fillPrice: price }); },
@@ -34,12 +34,19 @@ function harness(env: Record<string, string> = ENABLED_ENV): Harness {
         },
         getOrderStatus: async (reference) => {
           const entry = statuses.get(reference)!;
+          if (h.statusFails && entry.request.orderType !== "SL_M") return { ok: false, error: { code: "GROWW_STATUS_FAILED", message: "status unavailable", retryable: true, safeStateImpact: "BLOCK_NEW_ENTRIES" } } as never;
           const status = entry.state === "FILLED" ? "EXECUTED" : entry.state === "CANCELLED" ? "CANCELLED" : entry.request.orderType === "SL_M" ? "TRIGGER_PENDING" : "OPEN";
           return { ok: true, value: { brokerOrderId: `G-${reference}`, status, filledQuantity: entry.state === "FILLED" ? entry.request.quantity : 0, remainingQuantity: entry.state === "FILLED" ? 0 : entry.request.quantity, averageFillPrice: entry.state === "FILLED" ? entry.fillPrice : undefined } };
         },
         cancelOrder: async (id) => {
           h.cancels.push(String(id));
           const entry = statuses.get(String(id).replace(/^G-/, ""));
+          if (entry && entry.state === "OPEN" && h.fillMode === "late" && entry.request.orderType === "LIMIT" && entry.request.side === "BUY") {
+            // The entry fills at the moment it is being cancelled: the cancel fails, Groww holds the position.
+            entry.state = "FILLED";
+            h.brokerPositions.push({ symbol: entry.request.symbol, quantity: entry.request.quantity, averagePrice: Number(entry.request.price) });
+            return { ok: false, error: { code: "GROWW_CANCEL_FAILED", message: "order already executed", retryable: false, safeStateImpact: "NONE" } } as never;
+          }
           if (entry && entry.state === "OPEN") entry.state = "CANCELLED";
           return { ok: true, value: { brokerOrderId: String(id), status: "CANCELLED", filledQuantity: 0, remainingQuantity: 0 } };
         },
@@ -156,6 +163,64 @@ describe("LiveTradingService", () => {
     expect(h.cancels).toHaveLength(1);
     expect(Array.from(h.saved.values()).every((order) => order.status === "CANCELLED")).toBe(true);
     expect((await service.status()).positions).toHaveLength(0);
+  });
+
+  it("tracks and protects an entry that fills while it is being cancelled", async () => {
+    const h = harness();
+    h.fillMode = "late";
+    const service = new LiveTradingService(h.deps);
+    const preview = await service.preview(ticket);
+    const result = await service.confirm(preview.token, "482913");
+    if (!result.ok) throw new Error(result.error);
+    expect(result.order).toMatchObject({ status: "OPEN", quantity: 65, price: 100.5, stopLoss: 80 });
+    expect(h.stopOrders()).toHaveLength(1);
+    const status = await service.status();
+    expect(status.positions).toHaveLength(1);
+    expect(status.untrackedPositions).toHaveLength(0);
+  });
+
+  it("recovers a fill from Groww positions when the order status cannot be read", async () => {
+    const h = harness();
+    h.fillMode = "late";
+    h.statusFails = true;
+    const service = new LiveTradingService(h.deps);
+    const preview = await service.preview(ticket);
+    const result = await service.confirm(preview.token, "482913");
+    if (!result.ok) throw new Error(result.error);
+    expect(result.order).toMatchObject({ status: "OPEN", quantity: 65 });
+    expect(h.stopOrders()).toHaveLength(1);
+  });
+
+  it("never reports 'not filled' when the fill cannot be confirmed either way", async () => {
+    const h = harness();
+    h.fillMode = "none";
+    h.statusFails = true;
+    const service = new LiveTradingService(h.deps);
+    const preview = await service.preview(ticket);
+    const result = await service.confirm(preview.token, "482913");
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/could not be confirmed/);
+    expect(Array.from(h.saved.values()).at(-1)).toMatchObject({ exitReason: "FILL_UNCONFIRMED" });
+  });
+
+  it("lists Groww positions the app is not tracking, and tracks one with a Groww stop on request", async () => {
+    const h = harness();
+    h.brokerPositions.push({ symbol: instrument.tradingSymbol, quantity: 130, averagePrice: 95 }, { symbol: "OLDCLOSED", quantity: 0, averagePrice: 10 });
+    const service = new LiveTradingService(h.deps);
+    const status = await service.status();
+    expect(status.untrackedPositions).toEqual([{ symbol: instrument.tradingSymbol, quantity: 130, averagePrice: 95 }]);
+    expect((await service.adopt({ symbol: instrument.tradingSymbol, stopLoss: 85, target: 130, pin: "000000" })).status).toBe(401);
+    expect((await service.adopt({ symbol: instrument.tradingSymbol, stopLoss: 105, target: 130, pin: "482913" })).status).toBe(422); // stop above the live premium
+    const adopted = await service.adopt({ symbol: instrument.tradingSymbol, stopLoss: 85, target: 130, pin: "482913" });
+    if (!adopted.ok) throw new Error(adopted.error);
+    expect(adopted.order).toMatchObject({ status: "OPEN", quantity: 130, price: 95, stopLoss: 85, target: 130, mode: "ALGO_LIVE" });
+    expect(h.stopOrders().at(-1)).toMatchObject({ side: "SELL", orderType: "SL_M", quantity: 130, triggerPrice: 85 });
+    h.setClock(MONDAY_1030_IST + 60_000);
+    const after = await service.status();
+    expect(after.positions).toHaveLength(1);
+    expect(after.untrackedPositions).toHaveLength(0);
+    // The Exit button works on it like any live position.
+    expect((await service.exit(adopted.order.id, "MANUAL_EXIT", "482913")).ok).toBe(true);
   });
 
   it("exits at target from the monitor and books realized P&L after charges", async () => {
@@ -281,6 +346,20 @@ describe("LiveTradingService automatic real-money orders", () => {
     expect(net(target)).toBeGreaterThanOrEqual(2 - 0.005);
     expect(net(target - 0.05)).toBeLessThan(2 - 0.005);
     expect(target).toBeGreaterThan(100.5 + 2 * 10.5);
+  });
+
+  it("says when a restart dropped today's arming, and not after a deliberate disarm", async () => {
+    const h = harness(AUTO_ENV);
+    const service = new LiveTradingService(h.deps);
+    expect((await service.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 })).ok).toBe(true);
+    expect((await service.status()).auto.lostArm).toBeNull();
+    simulateRestartForTests();
+    expect((await service.status()).auto).toMatchObject({ armed: null, lostArm: { strategy: "PDL_BF", lots: 1 } });
+    expect((await service.autoPlace(auto({ strategy: "PDL_BF", lots: 1 }))).error).toMatch(/not armed/); // the marker never re-arms
+    expect((await service.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 })).ok).toBe(true);
+    service.disarmAuto();
+    expect(lostLiveAutoArm(MONDAY_1030_IST)).toBeNull();
+    expect(lostLiveAutoArm(MONDAY_1030_IST + 86_400_000)).toBeNull();
   });
 
   it("will not arm more lots than the server allows per order", async () => {
