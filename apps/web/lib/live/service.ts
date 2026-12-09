@@ -107,7 +107,7 @@ export function dailyState(orders: OrderRecord[], nowMs: number): DailyState {
   };
 }
 
-export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument | undefined, ltp: number | null, state: DailyState, config: LiveConfig, nowMs: number, brokerHealthy: boolean): { checks: Check[]; maxLoss: number; reward: number; charges: number; rewardRisk: number; orderValue: number } {
+export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument | undefined, ltp: number | null, state: DailyState, config: LiveConfig, nowMs: number, brokerHealthy: boolean, entryWindow: LiveConfig["entryWindow"] = config.entryWindow): { checks: Check[]; maxLoss: number; reward: number; charges: number; rewardRisk: number; orderValue: number } {
   const clock = istClock(nowMs);
   const charges = estimateCharges(ticket.limitPrice, ticket.stopLoss, ticket.quantity, ticket.exchange);
   const maxLoss = round2((ticket.limitPrice - ticket.stopLoss) * ticket.quantity + charges);
@@ -119,7 +119,7 @@ export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument |
   const checks: Check[] = [
     { key: "enabled", label: "Live trading enabled on the server", passed: config.enabled, detail: config.enabled ? "All server switches are on" : config.disabledReasons.join("; ") },
     { key: "broker", label: "Groww connected and authenticated", passed: brokerHealthy, detail: brokerHealthy ? "Health check passed" : "Groww health check failed" },
-    { key: "session", label: "Inside the live entry window", passed: clock.weekday >= 1 && clock.weekday <= 5 && clock.minute >= config.entryWindow.start && clock.minute < config.entryWindow.end, detail: `IST ${String(Math.floor(clock.minute / 60)).padStart(2, "0")}:${String(clock.minute % 60).padStart(2, "0")}` },
+    { key: "session", label: "Inside the live entry window", passed: clock.weekday >= 1 && clock.weekday <= 5 && clock.minute >= entryWindow.start && clock.minute < entryWindow.end, detail: `IST ${String(Math.floor(clock.minute / 60)).padStart(2, "0")}:${String(clock.minute % 60).padStart(2, "0")}` },
     { key: "contract", label: "Contract exists in the Groww contract master and is tradable", passed: Boolean(instrument && instrument.segment === "FNO" && instrument.tradingSymbol === ticket.symbol && instrument.isReserved !== true && instrument.buyAllowed !== false), detail: instrument ? `${instrument.tradingSymbol} · lot ${instrument.lotSize} · freeze ${instrument.freezeQuantity}` : "Not found" },
     { key: "quote", label: "Live option quote available", passed: ltp !== null && ltp > 0, detail: ltp ? `LTP ₹${ltp}` : "No live quote" },
     { key: "lots", label: `Lots within limit (max ${limits.maxLotsPerOrder})`, passed: Number.isInteger(ticket.lots) && ticket.lots >= 1 && ticket.lots <= limits.maxLotsPerOrder, detail: `${ticket.lots} lot(s) = ${ticket.quantity} qty` },
@@ -133,6 +133,16 @@ export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument |
     { key: "duplicate", label: "No open live position in this contract", passed: !state.openPositions.some((order) => order.symbol === ticket.symbol), detail: ticket.symbol },
   ];
   return { checks, maxLoss, reward, charges, rewardRisk, orderValue };
+}
+
+const PDL_BF_LIVE_ENTRY_END = 15 * 60;
+
+function autoEntryWindow(strategy: AutoStrategy, config: LiveConfig, environment: NodeJS.ProcessEnv): LiveConfig["entryWindow"] {
+  if (strategy !== "PDL_BF") return config.entryWindow;
+  const end = environment.LIVE_ENTRY_END?.trim()
+    ? Math.min(config.entryWindow.end, PDL_BF_LIVE_ENTRY_END)
+    : PDL_BF_LIVE_ENTRY_END;
+  return { start: config.entryWindow.start, end };
 }
 
 type MonitorState = { timer: ReturnType<typeof setInterval> | null; ticks: number; lastTickAt: string | null; lastError: string | null; exiting: Set<string>; positions: Map<string, OrderRecord>; hydrated: boolean; busy: boolean };
@@ -239,7 +249,7 @@ export class LiveTradingService {
       built.ticket = { ...built.ticket, stopLoss: prices.stop, ...(prices.target !== null ? { target: prices.target } : {}) };
     }
     const [state, brokerHealthy] = await Promise.all([this.state(), this.healthy()]);
-    const evaluation = evaluateTicket(built.ticket, built.instrument, built.ltp, state, config, now, brokerHealthy);
+    const evaluation = evaluateTicket(built.ticket, built.instrument, built.ltp, state, config, now, brokerHealthy, autoEntryWindow(input.strategy, config, this.deps.env));
     const failed = evaluation.checks.filter((check) => !check.passed);
     if (failed.length) return { ok: false as const, status: 403, error: `Live checks failed at ${arm.lots} lot(s): ${failed.map((check) => `${check.label} (${check.detail})`).join("; ")}`, checks: evaluation.checks };
     if (!claimLiveSetup(input.setupId, now)) return { ok: false as const, status: 409, error: "This setup was already sent to Groww" };

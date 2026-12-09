@@ -6,6 +6,8 @@ import { LiveTradingService, estimateCharges, netRewardTarget, resetLiveMonitor,
 import { resetLiveAutoArm } from "../../apps/web/lib/live/auto-arm";
 
 const MONDAY_1030_IST = Date.parse("2026-09-28T05:00:00Z");
+const MONDAY_1459_IST = Date.parse("2026-09-28T09:29:00Z");
+const MONDAY_1500_IST = Date.parse("2026-09-28T09:30:00Z");
 const ENABLED_ENV = { EXECUTION_MODE: "ALGO_LIVE", LIVE_EXECUTION_ENABLED: "true", LIVE_COMPLIANCE_APPROVED: "true", LIVE_TRADING_CONFIRMATION: "true", GROWW_ACCESS_TOKEN: "test-token", LIVE_TRADING_PIN: "482913", LIVE_CONFIRM_SECRET: "unit-test-secret-0123456789", LIVE_MAX_DAILY_LOSS: "5000", LIVE_MAX_LOTS_PER_ORDER: "2", LIVE_MAX_ORDER_VALUE: "50000" };
 const instrument: GrowwInstrument = { exchange: "NSE", exchangeToken: "1", tradingSymbol: "NIFTY26SEP25100CE", growwSymbol: "NSE-NIFTY-25100-CE", instrumentType: "CE", segment: "FNO", underlyingSymbol: "NIFTY", expiryDate: "2026-09-30", strikePrice: 25100, lotSize: 65, tickSize: 0.05, freezeQuantity: 1755, isReserved: false, buyAllowed: true };
 
@@ -281,6 +283,47 @@ describe("LiveTradingService automatic real-money orders", () => {
     expect(net(target)).toBeGreaterThanOrEqual(2 - 0.005);
     expect(net(target - 0.05)).toBeLessThan(2 - 0.005);
     expect(target).toBeGreaterThan(100.5 + 2 * 10.5);
+  });
+
+  it("allows PDL-BF auto entries until 15:00 without extending other live strategies", async () => {
+    const pdl = harness(AUTO_ENV);
+    pdl.setClock(MONDAY_1459_IST);
+    const pdlService = new LiveTradingService(pdl.deps);
+    await pdlService.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 });
+    const pdlResult = await pdlService.autoPlace(auto({ strategy: "PDL_BF", lots: 1, stopLoss: 90, target: 200, netRewardRisk: 2 }));
+    expect(pdlResult.ok).toBe(true);
+    expect(pdl.orders[0]).toMatchObject({ side: "BUY", orderType: "LIMIT", product: "MIS", quantity: 65 });
+
+    resetLiveAutoArm();
+    const other = harness(AUTO_ENV);
+    other.setClock(MONDAY_1459_IST);
+    const otherService = new LiveTradingService(other.deps);
+    await otherService.armAuto({ pin: "482913", strategy: "NIFTY_SNIPER", lots: 3 });
+    const otherResult = await otherService.autoPlace(auto({ premiumMultiples: { stop: 0.75, target: 2 } }));
+    expect(otherResult.ok).toBe(false);
+    expect(otherResult.error).toContain("Inside the live entry window");
+    expect(other.orders).toHaveLength(0);
+  });
+
+  it("refuses PDL-BF auto entries at 15:00 and honors an explicitly earlier live cutoff", async () => {
+    const pdl = harness(AUTO_ENV);
+    pdl.setClock(MONDAY_1500_IST);
+    const service = new LiveTradingService(pdl.deps);
+    await service.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 });
+    const atCutoff = await service.autoPlace(auto({ strategy: "PDL_BF", lots: 1, stopLoss: 90, target: 200, netRewardRisk: 2 }));
+    expect(atCutoff.ok).toBe(false);
+    expect(atCutoff.error).toContain("IST 15:00");
+    expect(pdl.orders).toHaveLength(0);
+
+    resetLiveAutoArm();
+    const earlier = harness({ ...AUTO_ENV, LIVE_ENTRY_END: "14:30" });
+    earlier.setClock(MONDAY_1459_IST);
+    const earlierService = new LiveTradingService(earlier.deps);
+    await earlierService.armAuto({ pin: "482913", strategy: "PDL_BF", lots: 1 });
+    const beforeCutoff = await earlierService.autoPlace(auto({ strategy: "PDL_BF", lots: 1, stopLoss: 90, target: 200, netRewardRisk: 2 }));
+    expect(beforeCutoff.ok).toBe(false);
+    expect(beforeCutoff.error).toContain("Inside the live entry window");
+    expect(earlier.orders).toHaveLength(0);
   });
 
   it("will not arm more lots than the server allows per order", async () => {

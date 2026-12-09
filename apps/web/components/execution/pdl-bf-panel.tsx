@@ -82,7 +82,7 @@ export function PdlBfPanel({ embedded = false }: { embedded?: boolean } = {}) {
     try {
       const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "AUTO_TRADER", underlying, enabled, strategy: "PDL_BF" }) });
       const body = await response.json();
-      setMessage(response.ok ? (enabled ? "Auto-execute ON (NIFTY, BANKNIFTY, SENSEX, as the PDL-BF index list allows): after every 1-minute close the server places trade 2 (3 lots) on a 1-minute close back above the level and trade 1 (1 lot) on the 5-minute close, on the best strike, through the Smart Scalper (paper)." : "Auto-execute off for PDL-BF.") : String(body.error ?? "Update failed"));
+      setMessage(response.ok ? (enabled ? "Auto-execute ON for PDL-BF: confirmed trade 1 (5m) and trade 2 (1m) setups go through the Smart Scalper. Trade 1 goes to Groww only when PDL-BF is separately armed LIVE; trade 2 stays paper." : "Auto-execute off for PDL-BF.") : String(body.error ?? "Update failed"));
       await load();
     } finally { setBusy(false); }
   }, [load]);

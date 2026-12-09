@@ -720,7 +720,7 @@ export default function ExecutionPage() {
       if (!response.ok) { setMessage(data.error ?? "Auto-execute update failed"); return; }
       setAutoTrader(data.autoTrader as AutoTrader);
       const text = enabled
-        ? `PDL-BF auto-execute ON for ${symbol}: the server places each confirmed breakdown failure on the Smart Scalper (paper), even with this page closed, one trade at a time.`
+        ? `PDL-BF auto-execute ON for ${symbol}: confirmed trade 1 (5m) and trade 2 (1m) setups go through the Smart Scalper. Trade 1 goes to Groww only when PDL-BF is separately armed LIVE; trade 2 stays paper.`
         : `PDL-BF auto-execute OFF for ${symbol}. Open positions are still managed on the server.`;
       setMessage(text);
       log(`[Auto-execute] ${text}`, "info");

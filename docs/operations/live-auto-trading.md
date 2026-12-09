@@ -1,7 +1,8 @@
 # Live auto-trading (real money, Groww, intraday)
 
-Confirmed **NIFTY Sniper** or **VWAP-EMA** setups can be bought on Groww automatically, intraday
-(product **MIS**), at **exactly** the number of lots you arm. Off by default.
+Confirmed **NIFTY Sniper**, **VWAP-EMA**, or PDL-BF setups can be bought on Groww automatically,
+intraday (product **MIS**), at **exactly** the number of lots you arm. Off by default. For PDL-BF,
+only trade 1 (5-minute confirmation) can go live; trade 2 (1-minute confirmation) stays paper.
 
 ## 1. Server switches (environment; none can be set from the browser)
 
@@ -28,6 +29,11 @@ Limits (refuse, never resize — set them so your chosen lots fit):
 | `LIVE_ENTRY_START` / `LIVE_ENTRY_END` | 09:35 / 14:45 | live entry window (IST) |
 | `LIVE_SQUARE_OFF` | 15:15 | every live position is closed by then |
 
+PDL-BF live entries use a 15:00 IST cutoff when `LIVE_ENTRY_END` is not explicitly set. An explicit
+`LIVE_ENTRY_END` remains a tighter cap, and 15:00 is the hard latest cutoff. Other live strategies
+and manual live orders keep the configured entry window. The separate PDL-BF strategy scanner can
+show setups later than the live cutoff; a confirmed signal alone does not bypass it.
+
 ## 2. Daily use
 
 1. Scalper desk header → **Money: Paper | Live** switch → **Live** → pick **Lots**, enter the PIN,
@@ -35,8 +41,9 @@ Limits (refuse, never resize — set them so your chosen lots fit):
    switches new trades back to the paper book (open live trades stay open and managed).
    It is armed for the strategy selected on the page, today only (expires at the end of the IST
    day and on any server restart).
-2. Switch **Auto-execute** on for that strategy (or press *Take trade*). Every confirmed setup is
-   then sent to Groww instead of the paper book.
+2. Switch **Auto-execute** on for that strategy. For PDL-BF, this switch and the PDL-BF **Live**
+   arm are both required: trade 1 then goes to Groww; trade 2 remains paper. Other strategies send
+   confirmed setups to Groww while armed.
 3. **Disarm** at any time (no PIN). Open live positions keep being managed.
 4. Live positions also show at the top of the **scalper desk's right panel** (red *LIVE · real money*
    cards). Type the trading PIN once in that panel, then **Modify SL / target** or **Exit** a live
