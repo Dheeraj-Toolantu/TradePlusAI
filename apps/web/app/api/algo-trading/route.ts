@@ -10,7 +10,8 @@ import { getMarketIntel, isIntelSymbol, istDate } from "../../../lib/market-inte
 import { DAILY_RISK_RULES, evaluateDailyRisk } from "../../../lib/daily-risk";
 import { getScalper } from "../../../lib/scalper-instance";
 import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
-import { ensureVwapAutoTrader, setVwapAutoTrader, vwapAutoTraderStatus, type AutoStrategy } from "../../../lib/vwap-auto-trader";
+import { ensureVwapAutoTrader, parallelIgnoreRules, setParallelStrategy, setVwapAutoTrader, vwapAutoTraderStatus, type AutoStrategy } from "../../../lib/vwap-auto-trader";
+import { configureSweepReversalRunner, runSweepReversal } from "../../../lib/sweep-reversal/runner";
 import { journalSniper } from "../../../lib/sniper-journal";
 import { configurePdlBfRunner, runPdlBf } from "../../../lib/pdl-bf/runner";
 import { storedStrikeSamples } from "../../../lib/oi-strike-samples";
@@ -376,6 +377,17 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const body = await request.json().catch(() => ({})) as RecordValue;
   if (String(body.action ?? "").toUpperCase() === "PLACE_ON_SCALPER") return placeOnScalper(body, new URL(request.url).origin);
+  if (String(body.action ?? "").toUpperCase() === "AUTO_TRADER_PARALLEL") {
+    // Run a second strategy in parallel with the primary one (strategy null = parallel off).
+    ensureVwapAutoTrader(new URL(request.url).origin);
+    try {
+      const strategy = body.strategy === null || body.strategy === "" || body.strategy === "NONE" || body.strategy === undefined ? null : String(body.strategy).toUpperCase();
+      const status = await setParallelStrategy({ strategy, enabled: body.enabled === undefined ? undefined : body.enabled === true, index: String(body.underlying ?? body.symbol ?? "") });
+      return NextResponse.json({ autoTrader: status });
+    } catch (error) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : "Parallel strategy update failed" }, { status: 400 });
+    }
+  }
   if (String(body.action ?? "").toUpperCase() === "AUTO_TRADER") {
     // Switch server-side auto-execution of the VWAP-EMA scalper on or off for one index.
     ensureVwapAutoTrader(new URL(request.url).origin);
@@ -560,6 +572,13 @@ async function placeOnScalper(body: RecordValue, origin: string) {
     const result = await runPdlBf(underlying, { place: true });
     return NextResponse.json({ ...result, strategy: "PDL_BF" }, { status: result.placed || result.waiting ? 200 : result.blockedByOpenTrade ? 409 : 403 });
   }
+  if (String(body.strategy ?? "").toUpperCase() === "SWEEP_REV") {
+    // NIFTY Sweep Reversal: PDL / PDH / previous-4H failed breaks on NIFTY spot, VIX + Greeks strike choice,
+    // placed on the paper Smart Scalper and managed on the NIFTY levels.
+    configureSweepReversalRunner({ origin });
+    const result = await runSweepReversal(underlying, { place: true });
+    return NextResponse.json({ ...result, strategy: "SWEEP_REV" }, { status: result.placed || result.waiting ? 200 : result.blockedByOpenTrade ? 409 : 403 });
+  }
   const strategy = strategyOf(body.strategy);
   const sniper = strategy === SNIPER;
   if (indexError(strategy, underlying)) return NextResponse.json({ placed: false, error: indexError(strategy, underlying) }, { status: 400 });
@@ -624,7 +643,7 @@ async function placeOnScalper(body: RecordValue, origin: string) {
     // chosen lots, with a max-loss exit scaled to the trade's real risk.
     const fixedLots = ScalperBook.settings(settings).sniperSizing === "FIXED_LOTS";
     const plan = sniperPlan({ ...(setup as SniperSetup), lots: fixedLots ? ScalperBook.settings(settings).sniperLots : (setup as SniperSetup).lots }, live, lot, fixedLots);
-    const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason, ruleLimits: SNIPER_LIMITS });
+    const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason, ruleLimits: SNIPER_LIMITS, ignoreRules: parallelIgnoreRules(SNIPER) });
     if (result.placed) ensureScalperMonitor(origin);
     void journalSniper({ underlying, origin: String(body.origin ?? "MANUAL"), analysis, placed: Boolean(result.placed), reasons: result.placed ? [] : [String((result as { error?: string }).error ?? "refused")], position: (result as { position?: unknown }).position });
     return NextResponse.json({ ...result, setup, strategy: SNIPER }, { status: result.placed ? 200 : 409 });
@@ -642,7 +661,7 @@ async function placeOnScalper(body: RecordValue, origin: string) {
     // Re-plan on the actual fill: refuse beyond max_entry, re-check R:R, re-size on stressed risk.
     risk: { maxEntry: setup.max_entry, maxTarget: setup.max_target, minRiskReward: setup.min_risk_reward, stopGap: setup.stop_gap, feesAtStopPerLot: setup.fees_at_stop_per_lot, lotSize: lot },
   };
-  const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason });
+  const result = await getScalper().place(underlying, plan, contracts, { setupId: setup.setup_id, settings, entryBlockedReason, ignoreRules: parallelIgnoreRules(SCALP) });
   // Exits are managed on the server from here on, whether or not a browser stays open.
   if (result.placed) ensureScalperMonitor(origin);
   return NextResponse.json({ ...result, setup }, { status: result.placed ? 200 : 409 });

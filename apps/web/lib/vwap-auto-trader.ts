@@ -2,7 +2,7 @@ import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 import { getScalper } from "./scalper-instance";
 import { entryOpen, entryWindowLabel } from "./underlyings";
-import type { PositionView, ScalperSettings } from "../../../services/paper-trading/src/smart-scalper";
+import type { PositionView, ScalperSettings, TrailRule } from "../../../services/paper-trading/src/smart-scalper";
 
 /**
  * Server-side auto-execution of the selected strategy onto the paper Smart Scalper: the VWAP-EMA-ADX
@@ -18,20 +18,34 @@ import type { PositionView, ScalperSettings } from "../../../services/paper-trad
  *
  * Everything the placement path already enforces still applies: the kill switch, SAFE_MODE, daily
  * risk, broker health, the trade cap, the loss cool-down, each underlying's session (09:15-15:30 IST index options, 09:20-22:45 IST MCX). Paper only.
+ *
+ * PARALLEL STRATEGIES: a second strategy (`parallelStrategy`, with its own indices) can run alongside the
+ * primary one. Each tick runs both; each keeps its own one-trade-at-a-time rule, and the partner's open
+ * trade does not block it (the Smart Scalper is told to ignore the partner's trail rule). Off by default:
+ * then exactly one strategy trades and any open engine trade blocks the next entry, as before.
  */
 
-export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER";
-export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI" };
+export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER" | "SWEEP_REV";
+export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI", SWEEP_REV: "NIFTY Sweep Reversal" };
+/** The Smart Scalper trail rule each strategy's trades carry. */
+export const RULE_OF: Record<AutoStrategy, TrailRule> = { PDL_BF: "PDL_BF", VWAP_EMA_SCALP: "VWAP_EMA", NIFTY_SNIPER: "SNIPER", SWEEP_REV: "SWEEP_REV" };
+/** Strategies whose server runner manages several / its own open trades: it runs every tick even with a trade open. */
+const SELF_MANAGED = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV"]);
 /** PDL-BF (Previous Day Low Breakdown Failure) is the default strategy of the auto-trader. */
 export const DEFAULT_AUTO_STRATEGY: AutoStrategy = "PDL_BF";
 /** Bumped when the default strategy changes: a saved config from before is moved onto the new default once. */
 const DEFAULTS_VERSION = 2;
-export type AutoTraderConfig = { enabled: boolean; strategy: AutoStrategy; indices: string[]; riskReward: "1:1" | "1:2"; settings: Partial<ScalperSettings>; updatedAt: string | null; defaultsVersion?: number };
-export type AutoTraderEvent = { at: string; index: string; status: "PLACED" | "WAITING" | "BLOCKED" | "IN_TRADE" | "CLOSED" | "ERROR"; text: string };
+export type AutoTraderConfig = {
+  enabled: boolean; strategy: AutoStrategy; indices: string[]; riskReward: "1:1" | "1:2"; settings: Partial<ScalperSettings>; updatedAt: string | null; defaultsVersion?: number;
+  /** A second strategy run in parallel with the primary one (null = off), and the indices it trades. */
+  parallelStrategy?: AutoStrategy | null; parallelIndices?: string[];
+};
+export type AutoTraderEvent = { at: string; index: string; status: "PLACED" | "WAITING" | "BLOCKED" | "IN_TRADE" | "CLOSED" | "ERROR"; text: string; strategy?: AutoStrategy };
 export type AutoTraderDeps = {
   /** Run the strategy and place a confirmed setup; mirrors POST /api/algo-trading PLACE_ON_SCALPER. */
   place(input: { underlying: string; riskReward: string; settings: Partial<ScalperSettings>; strategy: AutoStrategy }): Promise<{ status: number; body: Record<string, unknown> }>;
-  openTrade(): Promise<PositionView | null>;
+  /** The open engine trade; with `rule`, only that strategy's own trade (parallel mode). */
+  openTrade(rule?: TrailRule): Promise<PositionView | null>;
   now(): number;
   load(): Promise<Partial<AutoTraderConfig> | null>;
   save(config: AutoTraderConfig): Promise<void>;
@@ -40,22 +54,29 @@ export type AutoTraderDeps = {
 type State = {
   config: AutoTraderConfig; loaded: boolean; timer: ReturnType<typeof setTimeout> | null; busy: boolean; origin: string; deps: AutoTraderDeps | null;
   lastRunAt: string | null; nextRunAt: string | null; lastPlacedAt: string | null; openTrade: PositionView | null; events: AutoTraderEvent[]; lastByIndex: Record<string, AutoTraderEvent>;
+  /** Parallel mode: each strategy's own open trade and latest event per index. */
+  openByStrategy: Partial<Record<AutoStrategy, PositionView | null>>; lastByStrategy: Partial<Record<AutoStrategy, Record<string, AutoTraderEvent>>>;
 };
 
 // Index options and MCX commodity options; each is traded inside its own session (lib/underlyings).
 const INDICES = new Set(["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL", "GOLD"]);
-const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { PDL_BF: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]), VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]) };
-const strategyOf = (value: unknown): AutoStrategy => (value === "NIFTY_SNIPER" ? "NIFTY_SNIPER" : value === "VWAP_EMA_SCALP" ? "VWAP_EMA_SCALP" : DEFAULT_AUTO_STRATEGY);
+export const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { PDL_BF: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]), VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]), SWEEP_REV: new Set(["NIFTY"]) };
+const KNOWN = new Set<AutoStrategy>(["PDL_BF", "VWAP_EMA_SCALP", "NIFTY_SNIPER", "SWEEP_REV"]);
+const strategyOf = (value: unknown): AutoStrategy => (KNOWN.has(value as AutoStrategy) ? value as AutoStrategy : DEFAULT_AUTO_STRATEGY);
+/** Strategies that trade a fixed index set with one switch (their own settings choose the indices). */
+const ALL_INDICES_SWITCH = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV"]);
 const CONFIG_DOC = ["settings", "vwapAutoTrader"] as const;
 /** Seconds after each minute's close: the 1-minute candle has to be complete in the feed. */
 const AFTER_CLOSE_MS = 6_000;
-const EMPTY: AutoTraderConfig = { enabled: false, strategy: DEFAULT_AUTO_STRATEGY, indices: [], riskReward: "1:2", settings: {}, updatedAt: null, defaultsVersion: DEFAULTS_VERSION };
+const EMPTY: AutoTraderConfig = { enabled: false, strategy: DEFAULT_AUTO_STRATEGY, indices: [], riskReward: "1:2", settings: {}, updatedAt: null, defaultsVersion: DEFAULTS_VERSION, parallelStrategy: null, parallelIndices: [] };
 
 const holder = globalThis as typeof globalThis & { __tradepulseVwapAutoTrader?: State };
 const state = (holder.__tradepulseVwapAutoTrader ??= {
   config: { ...EMPTY }, loaded: false, timer: null, busy: false, origin: "", deps: null,
-  lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {},
+  lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {},
 });
+state.openByStrategy ??= {};
+state.lastByStrategy ??= {};
 
 function defaultDeps(): AutoTraderDeps {
   return {
@@ -67,7 +88,7 @@ function defaultDeps(): AutoTraderDeps {
       });
       return { status: response.status, body: await response.json().catch(() => ({})) as Record<string, unknown> };
     },
-    openTrade: () => getScalper().currentEngineTrade(),
+    openTrade: (rule) => getScalper().currentEngineTrade(rule ? (position) => position.trail?.rule === rule : undefined),
     now: () => Date.now(),
     load: async () => { const snapshot = await getDoc(doc(db, ...CONFIG_DOC)); return snapshot.exists() ? snapshot.data() as Partial<AutoTraderConfig> : null; },
     save: async (config) => { await setDoc(doc(db, ...CONFIG_DOC), config); },
@@ -77,7 +98,9 @@ const deps = () => (state.deps ??= defaultDeps());
 
 function record(event: Omit<AutoTraderEvent, "at">) {
   const full = { ...event, at: new Date(deps().now()).toISOString() };
-  state.lastByIndex[event.index] = full;
+  if (event.strategy) (state.lastByStrategy[event.strategy] ??= {})[event.index] = full;
+  // lastByIndex is the primary strategy's view (the page's status line); the parallel one has lastByStrategy.
+  if (!event.strategy || event.strategy === state.config.strategy) state.lastByIndex[event.index] = full;
   // Repeated "waiting" lines for the same reason are not news: keep the log to changes.
   const last = state.events[0];
   if (!(last && last.index === full.index && last.status === full.status && last.text === full.text)) state.events = [full, ...state.events].slice(0, 30);
@@ -88,8 +111,25 @@ const sanitize = (raw: Partial<AutoTraderConfig> | null | undefined): AutoTrader
   const strategy = raw && raw.defaultsVersion !== DEFAULTS_VERSION ? DEFAULT_AUTO_STRATEGY : strategyOf(raw?.strategy);
   const allowed = STRATEGY_INDICES[strategy];
   const indices = [...new Set((Array.isArray(raw?.indices) ? raw!.indices : []).map((item) => String(item).toUpperCase()).filter((item) => allowed.has(item)))];
-  return { enabled: Boolean(raw?.enabled) && indices.length > 0, strategy, indices, riskReward: raw?.riskReward === "1:1" ? "1:1" : "1:2", settings: raw?.settings && typeof raw.settings === "object" ? raw.settings : {}, updatedAt: raw?.updatedAt ?? null, defaultsVersion: DEFAULTS_VERSION };
+  // The parallel strategy must differ from the primary one.
+  const parallel = raw?.parallelStrategy && KNOWN.has(raw.parallelStrategy) && raw.parallelStrategy !== strategy ? raw.parallelStrategy : null;
+  const parallelIndices = parallel ? [...new Set((Array.isArray(raw?.parallelIndices) ? raw!.parallelIndices : []).map((item) => String(item).toUpperCase()).filter((item) => STRATEGY_INDICES[parallel].has(item)))] : [];
+  return { enabled: Boolean(raw?.enabled) && indices.length > 0, strategy, indices, riskReward: raw?.riskReward === "1:1" ? "1:1" : "1:2", settings: raw?.settings && typeof raw.settings === "object" ? raw.settings : {}, updatedAt: raw?.updatedAt ?? null, defaultsVersion: DEFAULTS_VERSION, parallelStrategy: parallel, parallelIndices };
 };
+
+const parallelOn = (config: AutoTraderConfig) => Boolean(config.parallelStrategy && (config.parallelIndices ?? []).length);
+
+/**
+ * The partner strategy's trail rule(s) a placement must not be blocked by (parallel mode), else []. Used by
+ * every placement path (PDL-BF, Sweep Reversal, VWAP-EMA, NIFTY Sniper).
+ */
+export function parallelIgnoreRules(strategy: AutoStrategy | string): TrailRule[] {
+  const config = state.config;
+  if (!config.parallelStrategy) return [];
+  if (strategy === config.strategy) return [RULE_OF[config.parallelStrategy]];
+  if (strategy === config.parallelStrategy) return [RULE_OF[config.strategy]];
+  return [];
+}
 
 async function ensureLoaded() {
   if (state.loaded) return;
@@ -105,46 +145,64 @@ export async function vwapAutoTraderTick() {
     await ensureLoaded();
     const { config } = state;
     state.lastRunAt = new Date(deps().now()).toISOString();
-    if (!config.enabled || !config.indices.length) return { skipped: "off" as const };
-    // Each underlying has its own entry window (index options 09:15-15:30, MCX 09:20-22:45).
-    const now = deps().now();
-    const tradable = config.indices.filter((index) => entryOpen(index, now));
-    for (const index of config.indices.filter((item) => !tradable.includes(item))) record({ index, status: "BLOCKED", text: `Market closed for new entries (${entryWindowLabel(index)} on trading days)` });
-    if (!tradable.length) return { skipped: "hours" as const };
-    const before = state.openTrade;
-    const open = await deps().openTrade();
-    state.openTrade = open;
-    const name = AUTO_STRATEGY_NAMES[config.strategy];
-    if (before && !open) record({ index: before.underlying, status: "CLOSED", text: `${before.label} exited: the next ${name} entry is allowed` });
-    if (open && config.strategy !== "PDL_BF") {
-      record({ index: open.underlying, status: "IN_TRADE", text: `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL` });
-      return { skipped: "in-trade" as const };
-    }
-    let placedIndex: string | null = null;
-    for (const index of tradable) {
-      const result = await deps().place({ underlying: index, riskReward: config.riskReward, settings: config.settings, strategy: config.strategy }).catch((error: unknown) => ({ status: 0, body: { error: error instanceof Error ? error.message : "request failed" } as Record<string, unknown> }));
-      const body = result.body;
-      if (result.status === 200 && body.placed) {
-        state.lastPlacedAt = new Date(deps().now()).toISOString();
-        state.openTrade = (body.position as PositionView | undefined) ?? null;
-        record({ index, status: "PLACED", text: String(body.summary ?? "Placed on the Smart Scalper") });
-        // PDL-BF runs one strike per index side by side (or only the first-confirmed index; its runner
-        // decides): the other indices are still scanned this minute.
-        if (config.strategy === "PDL_BF") { placedIndex ??= index; continue; }
-        return { placed: index };
-      }
-      const reasons = Array.isArray(body.reasons) ? (body.reasons as unknown[]).slice(0, 4).join(", ") : "";
-      const error = String(body.error ?? `HTTP ${result.status}`);
-      if (body.waiting) { record({ index, status: "WAITING", text: String(body.summary ?? `${name}: waiting for a confirmed setup`) }); continue; }
-      if (body.blockedByOpenTrade) { record({ index, status: "IN_TRADE", text: open ? `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): ${error}` : error }); return { placed: null }; }
-      if (result.status === 0) record({ index, status: "ERROR", text: error });
-      else if (error.startsWith("V5 no-trade gate")) record({ index, status: "WAITING", text: `${name}: waiting for a confirmed setup${body.strategyReason && config.strategy === "NIFTY_SNIPER" ? ` (${String(body.strategyReason).slice(0, 160)})` : reasons ? `: ${reasons}` : ""}` });
-      else record({ index, status: "BLOCKED", text: `${error}${reasons ? ` (${reasons})` : ""}` });
-    }
-    return { placed: placedIndex };
+    const parallel = parallelOn(config);
+    const runs: Array<{ strategy: AutoStrategy; indices: string[] }> = [];
+    if (config.enabled && config.indices.length) runs.push({ strategy: config.strategy, indices: config.indices });
+    if (parallel) runs.push({ strategy: config.parallelStrategy!, indices: config.parallelIndices! });
+    if (!runs.length) return { skipped: "off" as const };
+    const results = [];
+    for (const run of runs) results.push(await runStrategy(run.strategy, run.indices, parallel));
+    // One strategy: its own result, as before. Two: placed if either placed.
+    if (results.length === 1) return results[0];
+    const placed = results.map((result) => ("placed" in result ? result.placed : null)).find(Boolean) ?? null;
+    return { placed, results };
   } finally {
     state.busy = false;
   }
+}
+
+async function runStrategy(strategy: AutoStrategy, indices: string[], parallel: boolean) {
+  const { config } = state;
+  // Each underlying has its own entry window (index options 09:15-15:30, MCX 09:20-22:45).
+  const now = deps().now();
+  const tradable = indices.filter((index) => entryOpen(index, now));
+  for (const index of indices.filter((item) => !tradable.includes(item))) record({ index, strategy, status: "BLOCKED", text: `Market closed for new entries (${entryWindowLabel(index)} on trading days)` });
+  if (!tradable.length) return { skipped: "hours" as const };
+  // Parallel mode: only this strategy's own trade counts; otherwise any engine trade (one at a time).
+  const before = parallel ? state.openByStrategy[strategy] ?? null : state.openTrade;
+  const open = await deps().openTrade(parallel ? RULE_OF[strategy] : undefined);
+  if (parallel) state.openByStrategy[strategy] = open;
+  if (!parallel || strategy === config.strategy) state.openTrade = open;
+  const name = AUTO_STRATEGY_NAMES[strategy];
+  if (before && !open) record({ index: before.underlying, strategy, status: "CLOSED", text: `${before.label} exited: the next ${name} entry is allowed` });
+  if (open && !SELF_MANAGED.has(strategy)) {
+    record({ index: open.underlying, strategy, status: "IN_TRADE", text: `${parallel ? `${name}: ` : ""}BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): no new trade until it exits at its target, SL or trailing SL` });
+    return { skipped: "in-trade" as const };
+  }
+  let placedIndex: string | null = null;
+  for (const index of tradable) {
+    const result = await deps().place({ underlying: index, riskReward: config.riskReward, settings: config.settings, strategy }).catch((error: unknown) => ({ status: 0, body: { error: error instanceof Error ? error.message : "request failed" } as Record<string, unknown> }));
+    const body = result.body;
+    if (result.status === 200 && body.placed) {
+      state.lastPlacedAt = new Date(deps().now()).toISOString();
+      const position = (body.position as PositionView | undefined) ?? null;
+      if (parallel) state.openByStrategy[strategy] = position;
+      if (!parallel || strategy === config.strategy) state.openTrade = position;
+      record({ index, strategy, status: "PLACED", text: `${parallel ? `${name}: ` : ""}${String(body.summary ?? "Placed on the Smart Scalper")}` });
+      // PDL-BF runs one strike per index side by side (or only the first-confirmed index; its runner
+      // decides): the other indices are still scanned this minute.
+      if (SELF_MANAGED.has(strategy)) { placedIndex ??= index; continue; }
+      return { placed: index };
+    }
+    const reasons = Array.isArray(body.reasons) ? (body.reasons as unknown[]).slice(0, 4).join(", ") : "";
+    const error = String(body.error ?? `HTTP ${result.status}`);
+    if (body.waiting) { record({ index, strategy, status: "WAITING", text: String(body.summary ?? `${name}: waiting for a confirmed setup`) }); continue; }
+    if (body.blockedByOpenTrade) { record({ index, strategy, status: "IN_TRADE", text: open ? `BUY ${open.label} open (SL ₹${open.stop ?? "--"} · T ₹${open.target ?? "--"}): ${error}` : error }); return { placed: null }; }
+    if (result.status === 0) record({ index, strategy, status: "ERROR", text: error });
+    else if (error.startsWith("V5 no-trade gate")) record({ index, strategy, status: "WAITING", text: `${name}: waiting for a confirmed setup${body.strategyReason && strategy === "NIFTY_SNIPER" ? ` (${String(body.strategyReason).slice(0, 160)})` : reasons ? `: ${reasons}` : ""}` });
+    else record({ index, strategy, status: "BLOCKED", text: `${error}${reasons ? ` (${reasons})` : ""}` });
+  }
+  return { placed: placedIndex };
 }
 
 function schedule() {
@@ -171,6 +229,17 @@ export function ensureVwapAutoTrader(origin?: string, injected?: AutoTraderDeps)
 export async function setVwapAutoTrader(input: { index: string; enabled: boolean; riskReward?: string; settings?: Partial<ScalperSettings>; strategy?: AutoStrategy }) {
   await ensureLoaded();
   const index = input.index.toUpperCase();
+  // The parallel strategy's own switch: on / off for its indices, the primary is untouched.
+  if (input.strategy && state.config.parallelStrategy && strategyOf(input.strategy) === state.config.parallelStrategy && state.config.parallelStrategy !== state.config.strategy) {
+    const parallel = state.config.parallelStrategy;
+    if (input.enabled && !STRATEGY_INDICES[parallel].has(index)) throw new Error(`${AUTO_STRATEGY_NAMES[parallel]} trades ${[...STRATEGY_INDICES[parallel]].join(", ")} only.`);
+    const current = state.config.parallelIndices ?? [];
+    const parallelIndices = ALL_INDICES_SWITCH.has(parallel) ? (input.enabled ? [...STRATEGY_INDICES[parallel]] : []) : input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
+    state.config = sanitize({ ...state.config, parallelIndices, settings: input.settings ?? state.config.settings, updatedAt: new Date(deps().now()).toISOString() });
+    record({ index, strategy: parallel, status: input.enabled ? "WAITING" : "BLOCKED", text: input.enabled ? `Parallel auto-execution on: ${AUTO_STRATEGY_NAMES[parallel]} runs alongside ${AUTO_STRATEGY_NAMES[state.config.strategy]}` : `Parallel ${AUTO_STRATEGY_NAMES[parallel]} auto-execution off for ${index}` });
+    await deps().save(state.config).catch(() => undefined);
+    return vwapAutoTraderStatus();
+  }
   // One strategy drives the auto-trader at a time; switching it applies to every watched index.
   const strategy = input.strategy ? strategyOf(input.strategy) : state.config.strategy;
   if (!INDICES.has(index)) throw new Error("Auto-execution trades NIFTY, BANKNIFTY, SENSEX, CRUDEOIL and GOLD options.");
@@ -179,7 +248,7 @@ export async function setVwapAutoTrader(input: { index: string; enabled: boolean
   const current = state.config.indices.filter((item) => STRATEGY_INDICES[strategy].has(item));
   // PDL-BF: one switch for NIFTY, BANKNIFTY and SENSEX together (its own settings choose the indices
   // and whether only the first-confirmed one trades).
-  const indices = strategy === "PDL_BF" ? (input.enabled ? [...STRATEGY_INDICES.PDL_BF] : []) : input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
+  const indices = ALL_INDICES_SWITCH.has(strategy) ? (input.enabled ? [...STRATEGY_INDICES[strategy]] : []) : input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
   state.config = sanitize({ ...state.config, strategy, indices, enabled: indices.length > 0, riskReward: (input.riskReward ?? state.config.riskReward) as AutoTraderConfig["riskReward"], settings: input.settings ?? state.config.settings, updatedAt: new Date(deps().now()).toISOString() });
   const name = AUTO_STRATEGY_NAMES[strategy];
   record({ index, status: input.enabled ? "WAITING" : "BLOCKED", text: input.enabled ? `Auto-execution on: a confirmed ${name} setup on ${index} is placed on the Smart Scalper${switched ? ` (strategy switched to ${name})` : ""}` : `Auto-execution off for ${index}` });
@@ -187,16 +256,47 @@ export async function setVwapAutoTrader(input: { index: string; enabled: boolean
   return vwapAutoTraderStatus();
 }
 
+/**
+ * Choose the strategy that runs IN PARALLEL with the primary one (null = parallel off), and switch it on or
+ * off. PDL-BF and Sweep Reversal trade their own index set with one switch; VWAP-EMA / Sniper take `index`.
+ */
+export async function setParallelStrategy(input: { strategy: AutoStrategy | string | null; enabled?: boolean; index?: string }) {
+  await ensureLoaded();
+  if (!input.strategy) {
+    const was = state.config.parallelStrategy;
+    state.config = sanitize({ ...state.config, parallelStrategy: null, parallelIndices: [], updatedAt: new Date(deps().now()).toISOString() });
+    if (was) record({ index: "ALL", strategy: was, status: "BLOCKED", text: `Parallel strategy off (${AUTO_STRATEGY_NAMES[was]})` });
+    await deps().save(state.config).catch(() => undefined);
+    return vwapAutoTraderStatus();
+  }
+  const strategy = String(input.strategy).toUpperCase() as AutoStrategy;
+  if (!KNOWN.has(strategy)) throw new Error("Unknown strategy for parallel execution.");
+  if (strategy === state.config.strategy) throw new Error(`${AUTO_STRATEGY_NAMES[strategy]} is already the primary strategy: choose a different one to run in parallel.`);
+  const allowed = STRATEGY_INDICES[strategy];
+  const index = String(input.index ?? "").toUpperCase();
+  if (input.enabled && !ALL_INDICES_SWITCH.has(strategy) && !allowed.has(index)) throw new Error(`${AUTO_STRATEGY_NAMES[strategy]} trades ${[...allowed].join(", ")} only.`);
+  const keep = state.config.parallelStrategy === strategy ? state.config.parallelIndices ?? [] : [];
+  const parallelIndices = input.enabled === undefined ? keep : !input.enabled ? [] : ALL_INDICES_SWITCH.has(strategy) ? [...allowed] : [...new Set([...keep, index])];
+  state.config = sanitize({ ...state.config, parallelStrategy: strategy, parallelIndices, updatedAt: new Date(deps().now()).toISOString() });
+  record({ index: index || "ALL", strategy, status: parallelIndices.length ? "WAITING" : "BLOCKED", text: parallelIndices.length ? `Parallel: ${AUTO_STRATEGY_NAMES[strategy]} runs alongside ${AUTO_STRATEGY_NAMES[state.config.strategy]} on ${parallelIndices.join(", ")}; each keeps its own one-trade-at-a-time rule` : `Parallel strategy set to ${AUTO_STRATEGY_NAMES[strategy]} (off until switched on)` });
+  await deps().save(state.config).catch(() => undefined);
+  return vwapAutoTraderStatus();
+}
+
+const tradeView = (trade: PositionView | null | undefined) => (trade ? { label: trade.label, underlying: trade.underlying, entry: trade.entry, stop: trade.stop, target: trade.target, stage: trade.trail?.stage ?? null } : null);
 export function vwapAutoTraderStatus() {
   return {
     ...state.config, running: Boolean(state.timer), lastRunAt: state.lastRunAt, nextRunAt: state.nextRunAt, lastPlacedAt: state.lastPlacedAt,
-    openTrade: state.openTrade ? { label: state.openTrade.label, underlying: state.openTrade.underlying, entry: state.openTrade.entry, stop: state.openTrade.stop, target: state.openTrade.target, stage: state.openTrade.trail?.stage ?? null } : null,
+    openTrade: tradeView(state.openTrade),
     lastByIndex: state.lastByIndex, events: state.events.slice(0, 15),
+    parallelStrategy: state.config.parallelStrategy ?? null, parallelIndices: state.config.parallelIndices ?? [], parallelEnabled: parallelOn(state.config),
+    parallelOpenTrade: state.config.parallelStrategy ? tradeView(state.openByStrategy[state.config.parallelStrategy]) : null,
+    lastByStrategy: state.lastByStrategy,
   };
 }
 
 /** Tests only. */
 export function resetVwapAutoTrader() {
   if (state.timer) clearTimeout(state.timer);
-  Object.assign(state, { config: { ...EMPTY }, loaded: false, timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {} });
+  Object.assign(state, { config: { ...EMPTY }, loaded: false, timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {} });
 }

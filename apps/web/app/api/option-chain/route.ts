@@ -31,6 +31,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
   const delta = num(greeks.delta);
   const theta = num(greeks.theta);
   const gamma = num(greeks.gamma);
+  const vega = num(greeks.vega);
   const openInterest = num(side?.open_interest);
   const volume = num(side?.volume);
   // Groww chain rows carry LTP but not live bid/ask; approximate the spread from IV.
@@ -55,6 +56,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
     delta: Math.round(delta * 1000) / 1000,
     theta: Math.round(theta * 100) / 100,
     gamma: Math.round(gamma * 1e6) / 1e6,
+    vega: Math.round(vega * 100) / 100,
     lotSize,
     tickSize,
     freezeQuantity,
@@ -66,7 +68,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
 
 export async function GET(request: Request) {
   const symbol = (new URL(request.url).searchParams.get("symbol") ?? "NIFTY").toUpperCase();
-  const full = new URL(request.url).searchParams.get("full") === "true";
+  const full = ["true", "1"].includes(new URL(request.url).searchParams.get("full") ?? "");
   try {
     // NSE / BSE index options or MCX commodity options, as Groww's instrument catalog lists them.
     const derivatives = await derivativesFor(symbol);
