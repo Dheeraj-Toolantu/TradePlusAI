@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GrowwInstrumentCatalog, parseGrowwInstrumentsCsv } from "../../adapters/groww/src/groww-instruments";
-import { matchesOptionQuery } from "../../apps/web/app/api/groww-instruments/route";
+import { matchesOptionQuery } from "../../apps/web/lib/instrument-search";
 
 const csv = [
   "exchange,exchange_token,trading_symbol,groww_symbol,name,instrument_type,segment,series,isin,underlying_symbol,underlying_exchange_token,expiry_date,strike_price,lot_size,tick_size,freeze_quantity,is_reserved,buy_allowed,sell_allowed",

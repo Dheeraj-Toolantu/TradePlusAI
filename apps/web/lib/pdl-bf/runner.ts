@@ -11,6 +11,7 @@ import { liveService } from "../live/default-deps";
 import type { AutoPlaceInput } from "../live/service";
 import { getScalper } from "../scalper-instance";
 import { ensureScalperMonitor } from "../scalper-monitor";
+import { parallelIgnoreRules } from "../vwap-auto-trader";
 import * as store from "./journal-store";
 
 /**
@@ -334,7 +335,9 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
   }
   const scalper = getScalper();
   // Another strategy's engine trade blocks PDL-BF (and an open PDL-BF trade blocks the others).
-  const other = await scalper.currentEngineTrade((position) => position.trail?.rule !== "PDL_BF");
+  // A strategy running in PARALLEL with PDL-BF (auto-trader setting) does not block it.
+  const ignore = parallelIgnoreRules("PDL_BF");
+  const other = await scalper.currentEngineTrade((position) => position.trail?.rule !== "PDL_BF" && !(position.trail && ignore.includes(position.trail.rule)));
   if (other) {
     for (const item of candidates) noteValidation(underlying, item.setup, `Skipped: a trade is already open (${other.label})`);
     return { placed: false, waiting: false, blockedByOpenTrade: true, error: `A trade is already open (BUY ${other.label}): PDL-BF waits until it exits.`, summary: "" };
@@ -461,6 +464,7 @@ export async function runPdlBf(underlying: string, options: { place: boolean } =
       setupId: setup.setupId,
       settings: { maxLossPerTrade: config.maxRiskPerTrade, maxDailyLoss: config.maxDailyLoss, maxTrades: 20, lots: config.maxLots, smartTrail: false, runPastTarget: false },
       ruleLimits: { maxTrades: config.maxTradesPerDay, maxConsecutiveLosses: 99 },
+      ignoreRules: ignore,
     });
     if (!result.placed || !("position" in result) || !result.position) {
       const error = String((result as { error?: string }).error ?? "refused");
