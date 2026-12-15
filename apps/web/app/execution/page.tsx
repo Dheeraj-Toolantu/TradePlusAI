@@ -690,8 +690,8 @@ export default function ExecutionPage() {
   const onLiveExit = useCallback((id: string, pin: string) => liveRequest({ action: "exit", orderId: id, pin }, "exit"), [liveRequest]);
   // ---- real money: arm / disarm automatic live orders (server-checked; PIN to arm) -----------
   // With the PDL-BF desk selected, arming is for PDL-BF (trade 1 goes live; trade 2 stays on paper).
-  const armStrategyId: SignalStrategy | "PDL_BF" = pdlBfView ? "PDL_BF" : strategyId;
-  const armStrategyName = pdlBfView ? "PDL-BF (trade 1 only)" : strategy.name;
+  const armStrategyId: SignalStrategy | "PDL_BF" | "SWEEP_REV" = sweepView ? "SWEEP_REV" : pdlBfView ? "PDL_BF" : strategyId;
+  const armStrategyName = sweepView ? "NIFTY Sweep Reversal" : pdlBfView ? "PDL-BF (trade 1 only)" : strategy.name;
   /** Switch NEW trades between PAPER and LIVE (real money). LIVE arms today at exact lots with the PIN; PAPER disarms. */
   const setLiveMode = useCallback(async (target: "LIVE" | "PAPER", lots = 1, pin = ""): Promise<string | null> => {
     if (target === "LIVE" && !window.confirm(`REAL MONEY: switch ${armStrategyName} to LIVE at exactly ${lots} lot(s)?\n\nEvery confirmed setup today will be bought on Groww (intraday MIS) at ${lots} lot(s) with a stop-loss at Groww, without asking again. A trade the server limits cannot carry at that size is refused, never resized.`)) return "Cancelled";
@@ -722,7 +722,7 @@ export default function ExecutionPage() {
   const selectSweep = useCallback(() => {
     setPdlBfView(false);
     setSweepView(true);
-    setMessage("NIFTY Sweep Reversal selected (paper): CALL on a failed breakdown of PDL / previous 4H low, PUT on a failed breakout of PDH / previous 4H high; the strike comes from India VIX + Greeks. Turn Auto-execute on to let the server place confirmed setups on the Scalper, or run it in parallel with another strategy.");
+    setMessage("NIFTY Sweep Reversal selected (paper unless armed live): CALL on a failed breakdown of PDL / previous 4H low, PUT on a failed breakout of PDH / previous 4H high; the strike comes from India VIX + Greeks. Turn Auto-execute on to let the server place confirmed setups on the Scalper, or run it in parallel with another strategy.");
   }, []);
   // Sweep Reversal on the Scalper: Automatic is its server auto-execute (as the parallel strategy when it is set as one).
   const sweepAutoOn = Boolean((autoTrader?.enabled && autoTrader.strategy === "SWEEP_REV" && autoTrader.indices.includes("NIFTY")) || (autoTrader?.parallelEnabled && autoTrader.parallelStrategy === "SWEEP_REV"));
@@ -734,7 +734,7 @@ export default function ExecutionPage() {
       if (!response.ok) { setMessage(data.error ?? "Auto-execute update failed"); return; }
       setAutoTrader(data.autoTrader as AutoTrader);
       const text = enabled
-        ? `NIFTY Sweep Reversal auto-execute ON${parallel ? " (in parallel)" : ""}: confirmed setups go to the Smart Scalper (paper) with the India VIX + Greeks strike.`
+        ? `NIFTY Sweep Reversal auto-execute ON${parallel ? " (in parallel)" : ""}: confirmed setups go to the Smart Scalper (paper), or to Groww when Sweep Reversal is armed LIVE, with the India VIX + Greeks strike.`
         : "NIFTY Sweep Reversal auto-execute OFF. An open position is still managed (NIFTY stop, trail, 15:15 exit).";
       setMessage(text);
       log(`[Auto-execute] ${text}`, "info");
@@ -1070,7 +1070,7 @@ export default function ExecutionPage() {
             <>
               <div className="exec-live-auto" role="region" aria-label="Live auto-trading">
                 <p className="mi-note"><b>Live auto-trading (real money)</b> · {live?.auto?.armed
-                  ? <><b className="loss">ARMED</b>: {live.auto.armed.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : live.auto.armed.strategy === "PDL_BF" ? "PDL-BF (trade 1; trade 2 stays paper)" : "VWAP-EMA"}, exactly <b>{live.auto.armed.lots} lot(s)</b> per trade, today only. Confirmed setups go to Groww (intraday MIS) with a stop-loss at Groww.</>
+                  ? <><b className="loss">ARMED</b>: {live.auto.armed.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : live.auto.armed.strategy === "PDL_BF" ? "PDL-BF (trade 1; trade 2 stays paper)" : live.auto.armed.strategy === "SWEEP_REV" ? "NIFTY Sweep Reversal (exits on the NIFTY level; Groww stop on the premium)" : "VWAP-EMA"}, exactly <b>{live.auto.armed.lots} lot(s)</b> per trade, today only. Confirmed setups go to Groww (intraday MIS) with a stop-loss at Groww.</>
                   : live?.auto?.serverEnabled ? "not armed: setups go to the paper book." : `off on the server: ${[...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "status unavailable"}.`}</p>
                 {live?.auto?.serverEnabled ? (
                   <div className="exec-live-auto-row">

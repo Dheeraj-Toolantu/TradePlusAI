@@ -512,7 +512,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
           <select aria-label="Engine strategy" className="scalper-strategy" value={sweepMode ? "SWEEP_REV" : pdlMode ? "PDL_BF" : engineStrategy} onChange={(event) => {
             if (event.target.value === "SWEEP_REV") {
               sweepRev?.onSelect();
-              setNotice("NIFTY Sweep Reversal: after every 5-minute close the server looks for a sweep of PDL / previous 4H low that reclaims (CALL) or of PDH / previous 4H high that rejects (PUT), above / below the 50 SMA and VWAP with volume; it enters when the next candle breaks the signal candle with 1.5 ATR of room and 2R, on the strike India VIX + Greeks pick. Stop beyond the sweep, breakeven at +1R, ATR trail from +1.5R, exit 15:15. Trade: Automatic turns its auto-execute on (NIFTY, paper).");
+              setNotice("NIFTY Sweep Reversal: after every 5-minute close the server looks for a sweep of PDL / previous 4H low that reclaims (CALL) or of PDH / previous 4H high that rejects (PUT), above / below the 50 SMA and VWAP with volume; it enters when the next candle breaks the signal candle with 1.5 ATR of room and 2R, on the strike India VIX + Greeks pick. Stop beyond the sweep, breakeven at +1R, ATR trail from +1.5R, exit 15:15. Trade: Automatic turns its auto-execute on (NIFTY; paper, or Groww when Money is Live).");
               return;
             }
             if (event.target.value === "PDL_BF") {
@@ -550,13 +550,13 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
           {liveMode ? (() => {
             const isLive = Boolean(liveMode.armed);
             const otherStrategy = isLive && liveMode.armed!.strategy !== liveMode.strategyId;
-            const canLive = liveMode.available && (vwapMode || pdlMode);
-            const why = sweepMode ? "NIFTY Sweep Reversal trades are paper only (no live order routing yet)" : !vwapMode && !pdlMode ? "Level scalper trades are paper only; pick PDL-BF, VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
+            const canLive = liveMode.available && (vwapMode || serverMode);
+            const why = !vwapMode && !serverMode ? "Level scalper trades are paper only; pick PDL-BF, VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
             return (
               <span className={`scalper-money-mode${isLive ? " live" : ""}`} role="radiogroup" aria-label="Paper or live trading">
                 <small>Money</small>
                 <button type="button" role="radio" aria-checked={!isLive} className={!isLive ? "on" : ""} disabled={liveMode.busy} onClick={() => { setGoLive(false); if (isLive) void liveMode.onChange("PAPER"); }} title="New trades go to the paper book">Paper</button>
-                <button type="button" role="radio" aria-checked={isLive} className={isLive ? "on live" : ""} disabled={liveMode.busy || (!isLive && !canLive)} title={isLive ? `Live: ${liveMode.armed!.lots} lot(s) per trade${otherStrategy ? ` (armed for ${liveMode.armed!.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : liveMode.armed!.strategy === "PDL_BF" ? "PDL-BF" : "VWAP-EMA"})` : ""}` : canLive ? (pdlMode ? "Trade real money on Groww (lots + PIN): PDL-BF trade 1 goes live, trade 2 stays on paper" : "Trade real money on Groww (lots + PIN)") : why} onClick={() => { if (!isLive) { setGoLiveError(null); setGoLiveLots(Math.min(goLiveLots, liveMode.maxLots)); setGoLive((value) => !value); } }}>
+                <button type="button" role="radio" aria-checked={isLive} className={isLive ? "on live" : ""} disabled={liveMode.busy || (!isLive && !canLive)} title={isLive ? `Live: ${liveMode.armed!.lots} lot(s) per trade${otherStrategy ? ` (armed for ${liveMode.armed!.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper" : liveMode.armed!.strategy === "PDL_BF" ? "PDL-BF" : liveMode.armed!.strategy === "SWEEP_REV" ? "Sweep Reversal" : "VWAP-EMA"})` : ""}` : canLive ? (pdlMode ? "Trade real money on Groww (lots + PIN): PDL-BF trade 1 goes live, trade 2 stays on paper" : sweepMode ? "Trade real money on Groww (lots + PIN): NIFTY Sweep Reversal at exactly the armed lots, Groww stop on the premium, exits on the NIFTY level" : "Trade real money on Groww (lots + PIN)") : why} onClick={() => { if (!isLive) { setGoLiveError(null); setGoLiveLots(Math.min(goLiveLots, liveMode.maxLots)); setGoLive((value) => !value); } }}>
                   {isLive ? `LIVE · ${liveMode.armed!.lots} lot${liveMode.armed!.lots > 1 ? "s" : ""}${otherStrategy ? " (other strategy)" : ""}` : "Live"}
                 </button>
                 {goLive && !isLive ? (
@@ -603,10 +603,10 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
         {sweepMode ? (
           <div className={`scalper-engine ${sweepAutomatic ? "scalper-engine-live" : ""}`}>
             <span className={`scalper-mode scalper-mode-${sweepAutomatic ? "scalp" : "wait"}`}>{`Sweep Reversal · ${sweepAutomatic ? "AUTO (server)" : "MANUAL"}`}</span>
-            <span className="scalper-read">PDL / PDH / previous 4H sweep reversal · 1.5 ATR + 2R · SL beyond the sweep · VIX + Greeks strike · placed here by the server (paper)</span>
+            <span className="scalper-read">PDL / PDH / previous 4H sweep reversal · 1.5 ATR + 2R · SL beyond the sweep · VIX + Greeks strike · placed by the server (paper here, or Groww when armed live)</span>
             {symbol !== "NIFTY" ? <p className="scalper-auto-status">Sweep Reversal trades NIFTY options only. <button type="button" className="scalper-link" onClick={() => onSymbolChange("NIFTY")}>Switch to NIFTY</button></p> : null}
             {sweepAutomatic && sweepRev?.auto?.status ? <p className="scalper-auto-status">⚡ {sweepRev.auto.status}</p> : null}
-            <p>{sweepAutomatic ? "Automatic: the server places NIFTY Sweep Reversal trades on this Scalper (paper), also with this page closed. The position is managed on the NIFTY level: stop beyond the sweep, breakeven at +1R, 2x ATR trail from +1.5R, target before the next obstacle, exit 15:15, with a premium stop as backstop." : "Manual: Sweep Reversal setups are scanned and shown in the Sweep Reversal desk above but not placed. Choose Trade: Automatic to have the server place them here."}</p>
+            <p>{sweepAutomatic ? "Automatic: the server places NIFTY Sweep Reversal trades on this Scalper (paper) — or on Groww when Money is Live — also with this page closed. The position is managed on the NIFTY level: stop beyond the sweep, breakeven at +1R, 2x ATR trail from +1.5R, target before the next obstacle, exit 15:15, with a premium stop as backstop." : "Manual: Sweep Reversal setups are scanned and shown in the Sweep Reversal desk above but not placed. Choose Trade: Automatic to have the server place them here."}</p>
           </div>
         ) : pdlMode ? (
           <div className={`scalper-engine ${pdlAutomatic ? "scalper-engine-live" : ""}`}>

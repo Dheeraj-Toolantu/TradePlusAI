@@ -560,3 +560,85 @@ describe("LiveTradingService money (₹ P&L) stop and trail", () => {
     expect(h.saved.get(order.id)).toMatchObject({ status: "EXITED", exitReason: "MONEY_TARGET" });
   });
 });
+
+describe("LiveTradingService NIFTY Sweep Reversal (exits on the index level)", () => {
+  beforeEach(() => { resetLiveMonitor(); resetLiveAutoArm(); });
+  const AUTO_ENV = { ...ENABLED_ENV, LIVE_AUTO_EXECUTION_ENABLED: "true", LIVE_MAX_LOTS_PER_ORDER: "5", LIVE_MAX_ORDER_VALUE: "100000", LIVE_MAX_DAILY_LOSS: "20000" };
+  // Premium plan 80 / 120 is under 2R on the premium; the index plan is 2.5R.
+  const sweep = (overrides: Record<string, unknown> = {}) => ({ symbol: instrument.tradingSymbol, lots: 2, stopLoss: 80, target: 120, strategy: "SWEEP_REV" as const, setupId: "SWR:1", source: "AUTO Sweep Reversal NIFTY", trailRule: "UNDERLYING" as const, underlyingLevels: { direction: "CALL" as const, entry: 25100, stop: 25060, target: 25200, rewardRisk: 2.5 }, ...overrides });
+  const withSpot = (h: Harness) => { let spot: number | null = 25100; h.deps.spot = async () => spot; return (value: number | null) => { spot = value; }; };
+
+  it("arms SWEEP_REV, judges reward:risk on the index plan, records the index levels and keeps the Groww stop on the premium", async () => {
+    const h = harness(AUTO_ENV);
+    withSpot(h);
+    const service = new LiveTradingService(h.deps);
+    expect((await service.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 })).ok).toBe(true);
+    const result = await service.autoPlace(sweep());
+    if (!result.ok) throw new Error(String(result.error));
+    expect(result.order).toMatchObject({ quantity: 130, stopLoss: 80, trailRule: "UNDERLYING", trailStage: "INITIAL", underlyingLevels: { direction: "CALL", stop: 25060, initialStop: 25060, target: 25200 }, strategy: "LIVE_AUTO_SWEEP_REV" });
+    expect(h.stopOrders()[0]).toMatchObject({ orderType: "SL_M", triggerPrice: 80, quantity: 130 });
+  });
+
+  it("refuses an index-managed trade below the minimum reward:risk on the index, or with no index quote source", async () => {
+    const h = harness(AUTO_ENV);
+    withSpot(h);
+    const service = new LiveTradingService(h.deps);
+    await service.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 });
+    const result = await service.autoPlace(sweep({ underlyingLevels: { direction: "CALL", entry: 25100, stop: 25060, target: 25160, rewardRisk: 1.5 } }));
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/index plan/);
+    const blind = harness(AUTO_ENV);
+    const blindService = new LiveTradingService(blind.deps);
+    await blindService.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 });
+    expect((await blindService.autoPlace(sweep({ setupId: "SWR:3" }))).error).toMatch(/index quote/);
+    expect(blind.orders).toHaveLength(0);
+  });
+
+  it("does not trail on the premium, tightens the index stop only, and exits on the index stop with its stage", async () => {
+    const h = harness(AUTO_ENV);
+    const setSpot = withSpot(h);
+    const service = new LiveTradingService(h.deps);
+    await service.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 });
+    const result = await service.autoPlace(sweep());
+    if (!result.ok) throw new Error(String(result.error));
+    const id = result.order.id;
+    // Premium runs well past +1.5R: the premium stop stays (no premium trail), and the premium target does not exit.
+    h.setLtp(130);
+    setSpot(25150);
+    await service.tick();
+    expect((await service.order(id))).toMatchObject({ status: "OPEN", stopLoss: 80 });
+    expect((await service.adjustUnderlyingStop(id, { stop: 25102, stage: "BREAKEVEN" })).changed).toBe(true);
+    expect((await service.adjustUnderlyingStop(id, { stop: 25080, stage: "BREAKEVEN" })).changed).toBe(false);
+    setSpot(25101);
+    await service.tick();
+    expect(await service.order(id)).toMatchObject({ status: "EXITED", exitReason: "UNDERLYING_BREAKEVEN_STOP" });
+  });
+
+  it("exits a PUT on the index target, and on the premium stop as the backstop", async () => {
+    const h = harness(AUTO_ENV);
+    const setSpot = withSpot(h);
+    const service = new LiveTradingService(h.deps);
+    await service.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 });
+    const put = await service.autoPlace(sweep({ underlyingLevels: { direction: "PUT", entry: 25100, stop: 25140, target: 25000, rewardRisk: 2.5 } }));
+    if (!put.ok) throw new Error(String(put.error));
+    setSpot(25120);
+    await service.tick();
+    expect((await service.order(put.order.id))?.status).toBe("OPEN");
+    setSpot(24995);
+    await service.tick();
+    expect(await service.order(put.order.id)).toMatchObject({ status: "EXITED", exitReason: "UNDERLYING_TARGET" });
+
+    const h2 = harness(AUTO_ENV);
+    const setSpot2 = withSpot(h2);
+    resetLiveMonitor(); resetLiveAutoArm();
+    const service2 = new LiveTradingService(h2.deps);
+    await service2.armAuto({ pin: "482913", strategy: "SWEEP_REV", lots: 2 });
+    const call = await service2.autoPlace(sweep({ setupId: "SWR:9" }));
+    if (!call.ok) throw new Error(String(call.error));
+    // No index quote: the premium stop still protects (the app steps in after the Groww stop stays stuck for 3 checks).
+    setSpot2(null);
+    h2.setLtp(79);
+    await service2.tick(); await service2.tick(); await service2.tick();
+    expect(await service2.order(call.order.id)).toMatchObject({ status: "EXITED", exitReason: "PREMIUM_STOP" });
+  });
+});

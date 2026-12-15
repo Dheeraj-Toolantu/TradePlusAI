@@ -361,6 +361,65 @@ describe("Sweep Reversal runner -> Smart Scalper", () => {
     expect(dashboard.decisions.some((decision) => decision.status === "ACCEPTED")).toBe(true);
   });
 
+  it("LIVE: when armed, sends the trade to Groww at exactly the armed lots (not the Scalper), moves the live NIFTY stop, and exits at 15:15", async () => {
+    vi.setSystemTime(at("10:15"));
+    const runner = await import("../../apps/web/lib/sweep-reversal/runner");
+    let candles = [...previousSession(), ...today(SWEEP, RECLAIM, BREAK)];
+    const placed: Array<Record<string, unknown>> = [];
+    const orders = new Map<string, Record<string, unknown> & { status: string; underlyingLevels: { stop: number; target: number; entry: number; direction: string } }>();
+    const adjustments: Array<{ stop: number; stage: string }> = [];
+    const exits: string[] = [];
+    let lots = 1;
+    const chainNow = () => ({ spot: 26034, expiry: EXPIRY, updatedAt: Date.now() - 1000, contracts: chain(26034).map((row) => ({ symbol: row.symbol, contract: "CALL" as const, expiry: EXPIRY, strike: row.strike, premium: row.premium, bid: row.bid, ask: row.ask, openInterest: row.openInterest, volume: row.volume, iv: row.iv, delta: row.delta, gamma: row.gamma, theta: row.theta, lotSize: 65, tickSize: 0.05 })) });
+    runner.configureSweepReversalRunner({
+      origin: "http://test",
+      deps: {
+        candles: async () => ({ candles, delayed: false, volumeSource: null }),
+        chain: async () => chainNow(),
+        vix: async () => ({ value: 14, change: 0.1, at: Date.now() }),
+        now: () => Date.now(),
+        safety: () => ({ blocked: null }),
+        store: { loadConfig: async () => null, saveConfig: async () => undefined, listJournal: async () => [], saveJournal: async () => undefined, saveDecision: async () => undefined },
+        liveArm: () => ({ lots }),
+        placeLive: async (input) => {
+          placed.push(input as unknown as Record<string, unknown>);
+          const order = { id: `live-${placed.length}`, symbol: input.symbol, quantity: input.lots * 65, price: 150, stopLoss: input.stopLoss, target: input.target, status: "OPEN", createdAt: new Date(Date.now()).toISOString(), underlyingLevels: { ...input.underlyingLevels! } };
+          orders.set(order.id, order);
+          return { ok: true, order: order as never };
+        },
+        liveOrder: async (id) => (orders.get(id) as never) ?? null,
+        adjustLive: async (id, input) => { const order = orders.get(id)!; if (input.stop <= order.underlyingLevels.stop) return { changed: false }; order.underlyingLevels.stop = input.stop; adjustments.push(input); return { changed: true }; },
+        exitLive: async (id, reason) => { exits.push(reason); Object.assign(orders.get(id)!, { status: "EXITED", exitReason: reason, exitPrice: 170, realizedPnl: 1200, exitAt: new Date(Date.now()).toISOString() }); return { ok: true }; },
+      },
+    });
+    // More lots than the strategy's risk budget can carry: refused, never resized.
+    lots = 4;
+    const tooBig = await runner.runSweepReversal("NIFTY");
+    expect(tooBig).toMatchObject({ placed: false, error: expect.stringContaining("nothing resized") });
+    expect(placed).toHaveLength(0);
+    lots = 1;
+    const result = await runner.runSweepReversal("NIFTY");
+    expect(result).toMatchObject({ placed: true, live: true });
+    expect(placed[0]).toMatchObject({ strategy: "SWEEP_REV", lots: 1, trailRule: "UNDERLYING", setupId: expect.stringContaining("SWR:"), underlyingLevels: { direction: "CALL", entry: 26034 } });
+    expect((placed[0].underlyingLevels as { rewardRisk: number }).rewardRisk).toBeGreaterThanOrEqual(2);
+    // Nothing on the paper Scalper.
+    expect((await runner.sweepReversalDashboard()).positions).toHaveLength(0);
+    // One position at a time: the open live trade blocks a new entry.
+    expect((await runner.runSweepReversal("NIFTY")).placed).toBe(false);
+    // NIFTY runs: the live NIFTY stop is moved (tighten only).
+    vi.setSystemTime(at("10:30"));
+    candles = [...candles, ...bars(DAY, "10:15", [[26036, 26110, 26030, 26105], [26105, 26112, 26098, 26108]])];
+    await runner.runSweepReversal("NIFTY");
+    expect(adjustments.at(-1)).toMatchObject({ stage: "TRAILING" });
+    expect(orders.get("live-1")!.underlyingLevels.stop).toBeGreaterThan(26000);
+    // 15:15: the strategy exits the live trade and journals the result.
+    vi.setSystemTime(at("15:15"));
+    await runner.runSweepReversal("NIFTY");
+    expect(exits).toEqual(["EOD_EXIT_15_15"]);
+    const journal = (await runner.sweepReversalDashboard()).journal.find((row) => row.tradeId === "live-1")!;
+    expect(journal).toMatchObject({ live: true, status: "CLOSED", exitReason: "EOD_EXIT_15_15", netPnl: 1200 });
+  });
+
   it("refuses the trade when no fresh India VIX is available (FR-35)", async () => {
     vi.setSystemTime(at("10:15"));
     const runner = await import("../../apps/web/lib/sweep-reversal/runner");

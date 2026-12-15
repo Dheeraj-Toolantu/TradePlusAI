@@ -5,7 +5,8 @@ import { useCallback, useEffect, useState } from "react";
 /**
  * NIFTY Sweep Reversal (v5.0) desk: CALL on a failed breakdown of PDL / previous 4H low, PUT on a failed
  * breakout of PDH / previous 4H high, with 50 SMA + VWAP + candle + volume gates, a next-candle trigger,
- * 1.5 ATR / 2R feasibility and India VIX + Greeks strike selection. Paper only: trades go to the Smart Scalper.
+ * 1.5 ATR / 2R feasibility and India VIX + Greeks strike selection. Trades go to the Smart Scalper (paper), or to
+ * Groww when the trader armed Sweep Reversal for live auto-trading today (PIN, exact lots).
  */
 
 type Setup = { setupId: string; family: string; direction: string; state: string; code: string | null; reason: string; reference: { level: number; source: string }; sweepExtreme: number | null; sweepRatio: number | null; trigger: number | null; events: Array<{ at: number; state: string; text: string }> };
@@ -81,7 +82,7 @@ export function SweepReversalPanel({ symbol, onAutoTrader, onMessage }: { symbol
       const result = await response.json().catch(() => ({}));
       if (!response.ok) { onMessage?.(result.error ?? "Auto-execute update failed"); return; }
       if (result.autoTrader) onAutoTrader?.(result.autoTrader);
-      onMessage?.(enabled ? "Sweep Reversal auto-execute ON (NIFTY, paper): confirmed setups go to the Smart Scalper with the VIX / Greeks strike." : "Sweep Reversal auto-execute OFF. An open position is still managed (NIFTY stop, trail, 15:15 exit).");
+      onMessage?.(enabled ? "Sweep Reversal auto-execute ON (NIFTY): confirmed setups go to the Smart Scalper (paper), or to Groww if Sweep Reversal is armed LIVE today, with the VIX / Greeks strike." : "Sweep Reversal auto-execute OFF. An open position is still managed (NIFTY stop, trail, 15:15 exit).");
       await load();
     } finally { setBusy(false); }
   }, [auto?.parallelStrategy, load, onAutoTrader, onMessage]);
@@ -108,11 +109,11 @@ export function SweepReversalPanel({ symbol, onAutoTrader, onMessage }: { symbol
   const ind = data?.indicators;
   return (
     <div className="pdlbf sweeprev">
-      <p className="mi-note">NIFTY only · 5-minute candles · CALL after a sweep below <b>PDL</b> or the <b>previous 4H low</b> reclaims it; PUT after a sweep above <b>PDH</b> or the <b>previous 4H high</b> rejects it. The reclaim candle must close beyond the level, the 50 SMA and VWAP with a strong body and ≥ {n(data?.settings.strategy.minRelativeVolume)}× volume; entry only when the next candle breaks it, with ≥ {n(data?.settings.strategy.minAvailableMoveAtr)} ATR of room to the nearest obstacle and ≥ {n(data?.settings.strategy.minRewardRisk)}R. Stop beyond the sweep, breakeven at +1R, 2× ATR trail from +1.5R, exit {data?.entryWindow.split("exit ")[1] ?? "15:15"}. Strike: India VIX picks the delta band, then the lowest-premium contract passing liquidity, Greeks, theta and IV-stress checks. <b>Paper only</b>, on the Smart Scalper.</p>
+      <p className="mi-note">NIFTY only · 5-minute candles · CALL after a sweep below <b>PDL</b> or the <b>previous 4H low</b> reclaims it; PUT after a sweep above <b>PDH</b> or the <b>previous 4H high</b> rejects it. The reclaim candle must close beyond the level, the 50 SMA and VWAP with a strong body and ≥ {n(data?.settings.strategy.minRelativeVolume)}× volume; entry only when the next candle breaks it, with ≥ {n(data?.settings.strategy.minAvailableMoveAtr)} ATR of room to the nearest obstacle and ≥ {n(data?.settings.strategy.minRewardRisk)}R. Stop beyond the sweep, breakeven at +1R, 2× ATR trail from +1.5R, exit {data?.entryWindow.split("exit ")[1] ?? "15:15"}. Strike: India VIX picks the delta band, then the lowest-premium contract passing liquidity, Greeks, theta and IV-stress checks. Paper on the Smart Scalper; <b>live on Groww only when armed</b> (Money → Live, PIN, exact lots) with a Groww stop on the premium and exits on the NIFTY level.</p>
       {symbol !== "NIFTY" ? <p className="warning">Sweep Reversal trades NIFTY only; it keeps watching NIFTY while this page shows {symbol}.</p> : null}
       {error ? <p className="loss">{error}</p> : null}
       <div className={`exec-auto${autoOn ? " on" : ""}`} role="group" aria-label="Sweep Reversal auto-execute">
-        <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} disabled={busy || !data} onChange={(event) => void toggleAuto(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>NIFTY Sweep Reversal · paper{parallelOn ? " · running in parallel" : ""}</small></label>
+        <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} disabled={busy || !data} onChange={(event) => void toggleAuto(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>NIFTY Sweep Reversal · paper unless armed live{parallelOn ? " · running in parallel" : ""}</small></label>
         <span className="exec-auto-status">{data?.dataIssue ? `Data: ${data.dataIssue}` : autoOn ? `Watching NIFTY · last scan ${ist(data?.lastScanAt)} IST · entries ${data?.entryWindow}` : "Off: the read below is informational; nothing is placed."}</span>
         {auto?.enabled && !primaryOn && !parallelOn ? <small className="mi-note">The auto-trader&apos;s primary strategy is {auto.strategy}. Turning this on replaces it; use “Run in parallel” above to keep both.</small> : null}
         <button type="button" onClick={() => void scan()} disabled={busy}>{busy ? "…" : "Scan now"}</button>
