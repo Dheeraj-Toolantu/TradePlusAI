@@ -724,6 +724,26 @@ export default function ExecutionPage() {
     setSweepView(true);
     setMessage("NIFTY Sweep Reversal selected (paper): CALL on a failed breakdown of PDL / previous 4H low, PUT on a failed breakout of PDH / previous 4H high; the strike comes from India VIX + Greeks. Turn Auto-execute on to let the server place confirmed setups on the Scalper, or run it in parallel with another strategy.");
   }, []);
+  // Sweep Reversal on the Scalper: Automatic is its server auto-execute (as the parallel strategy when it is set as one).
+  const sweepAutoOn = Boolean((autoTrader?.enabled && autoTrader.strategy === "SWEEP_REV" && autoTrader.indices.includes("NIFTY")) || (autoTrader?.parallelEnabled && autoTrader.parallelStrategy === "SWEEP_REV"));
+  const toggleSweepAuto = useCallback(async (enabled: boolean) => {
+    try {
+      const parallel = autoTrader?.parallelStrategy === "SWEEP_REV";
+      const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: parallel ? "AUTO_TRADER_PARALLEL" : "AUTO_TRADER", underlying: "NIFTY", enabled, strategy: "SWEEP_REV" }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { setMessage(data.error ?? "Auto-execute update failed"); return; }
+      setAutoTrader(data.autoTrader as AutoTrader);
+      const text = enabled
+        ? `NIFTY Sweep Reversal auto-execute ON${parallel ? " (in parallel)" : ""}: confirmed setups go to the Smart Scalper (paper) with the India VIX + Greeks strike.`
+        : "NIFTY Sweep Reversal auto-execute OFF. An open position is still managed (NIFTY stop, trail, 15:15 exit).";
+      setMessage(text);
+      log(`[Auto-execute] ${text}`, "info");
+    } catch { setMessage("Auto-execute update failed"); }
+  }, [autoTrader?.parallelStrategy, log]);
+  const sweepOpen = autoTrader?.parallelStrategy === "SWEEP_REV" ? autoTrader.parallelOpenTrade : autoTrader?.strategy === "SWEEP_REV" ? autoTrader.openTrade : null;
+  const sweepStatus = sweepOpen
+    ? `Trade open: BUY ${sweepOpen.label} · SL ₹${money(sweepOpen.stop)} · T ₹${money(sweepOpen.target)}${sweepOpen.stage ? ` (${sweepOpen.stage.toLowerCase()})` : ""}: no new Sweep Reversal trade until it exits`
+    : sweepAutoOn ? (autoTrader?.lastByStrategy?.SWEEP_REV?.NIFTY?.text ?? "Watching NIFTY: scans after every candle close") : "";
   const togglePdlBfAuto = useCallback(async (enabled: boolean) => {
     try {
       const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "AUTO_TRADER", underlying: symbol, enabled, strategy: "PDL_BF" }) });
@@ -1036,7 +1056,8 @@ export default function ExecutionPage() {
         </div>
 
         <ScalperDesk symbol={symbol} onSymbolChange={switchIndex} chain={chain} expiry={chainExpiry} spot={quotes[symbol] ?? spot} onLog={log} onAutoChange={setAutoEnabled} refreshSignal={scalperRefresh} vwapScalp={vwapScalp} onPlaceVwapScalp={placeOnScalper} vwapAuto={autoTrader ? { enabled: autoOn, status: autoStatus, onChange: (enabled: boolean) => void toggleAutoTrader(enabled) } : null} pinnedElsewhere={pinnedElsewhere} signalStrategy={strategyId} onSignalStrategyChange={selectStrategy}
-          pdlBf={{ selected: pdlBfView, onSelect: selectPdlBf, onLeave: () => setPdlBfView(false), auto: autoTrader ? { enabled: pdlAutoOn, status: pdlStatus, onChange: (enabled: boolean) => void togglePdlBfAuto(enabled) } : null }} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
+          pdlBf={{ selected: pdlBfView, onSelect: selectPdlBf, onLeave: () => setPdlBfView(false), auto: autoTrader ? { enabled: pdlAutoOn, status: pdlStatus, onChange: (enabled: boolean) => void togglePdlBfAuto(enabled) } : null }}
+          sweepRev={{ selected: sweepView, onSelect: selectSweep, onLeave: () => setSweepView(false), auto: autoTrader ? { enabled: sweepAutoOn, status: sweepStatus, onChange: (enabled: boolean) => void toggleSweepAuto(enabled) } : null }} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
           liveMode={{ available: Boolean(live?.auto?.serverEnabled), reason: live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId: armStrategyId, busy: arming, onChange: setLiveMode }} />
 
         <article className="mi-card exec-orders">
