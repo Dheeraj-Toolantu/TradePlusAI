@@ -28,6 +28,13 @@ export function productionLiveDeps(environment: NodeJS.ProcessEnv = process.env)
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     env: environment,
+    // Index quote (CASH segment) for trades that exit on the index level.
+    async spot(underlying) {
+      const result = await new GrowwAdapter(transport).getQuotes([underlying]);
+      if ("error" in result) return null;
+      const price = Number(result.value[0]?.price);
+      return Number.isFinite(price) && price > 0 ? price : null;
+    },
   };
 }
 

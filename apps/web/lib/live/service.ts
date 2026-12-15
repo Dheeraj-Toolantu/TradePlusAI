@@ -24,6 +24,8 @@ export type LiveDeps = {
   now(): number;
   sleep(ms: number): Promise<void>;
   env: NodeJS.ProcessEnv;
+  /** Live underlying index price (NIFTY ...), for trades that exit on the index level. */
+  spot?(underlying: string): Promise<number | null>;
 };
 
 export type Check = { key: string; label: string; passed: boolean; detail: string };
@@ -37,7 +39,13 @@ export type AutoPlaceInput = PreviewInput & {
   /** Book half the lots (rounded down; needs 2+ lots) once the premium reaches this multiple of the fill, e.g. 1.5. */
   partialMultiple?: number;
   /** NIFTY Sniper staged trail in multiples of the fill (1.25x breakeven + charges, 1.5x lock 1.2x, 1.75x trail 0.2x). */
-  trailRule?: "SNIPER";
+  trailRule?: "SNIPER" | "UNDERLYING";
+  /**
+   * UNDERLYING rule (NIFTY Sweep Reversal): the position exits on the index level (stop / target in index
+   * points, moved by the strategy with adjustUnderlyingStop); the premium stop stays at Groww as the backstop.
+   * `rewardRisk` is the plan's reward:risk on the index, the measure the live R:R check uses for these trades.
+   */
+  underlyingLevels?: { direction: "CALL" | "PUT"; entry: number; stop: number; target: number; rewardRisk: number };
   /** Rupee P&L stop / trail / target on the whole position; replaces the trail rule and partial booking. */
   moneyTrail?: MoneyTrailConfig;
   /**
@@ -107,7 +115,7 @@ export function dailyState(orders: OrderRecord[], nowMs: number): DailyState {
   };
 }
 
-export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument | undefined, ltp: number | null, state: DailyState, config: LiveConfig, nowMs: number, brokerHealthy: boolean, entryWindow: LiveConfig["entryWindow"] = config.entryWindow): { checks: Check[]; maxLoss: number; reward: number; charges: number; rewardRisk: number; orderValue: number } {
+export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument | undefined, ltp: number | null, state: DailyState, config: LiveConfig, nowMs: number, brokerHealthy: boolean, entryWindow: LiveConfig["entryWindow"] = config.entryWindow, indexPlan?: { rewardRisk: number }): { checks: Check[]; maxLoss: number; reward: number; charges: number; rewardRisk: number; orderValue: number } {
   const clock = istClock(nowMs);
   const charges = estimateCharges(ticket.limitPrice, ticket.stopLoss, ticket.quantity, ticket.exchange);
   const maxLoss = round2((ticket.limitPrice - ticket.stopLoss) * ticket.quantity + charges);
@@ -126,7 +134,10 @@ export function evaluateTicket(ticket: LiveTicket, instrument: GrowwInstrument |
     { key: "freeze", label: "Quantity below exchange freeze limit", passed: !instrument?.freezeQuantity || ticket.quantity <= Number(instrument.freezeQuantity), detail: `freeze ${instrument?.freezeQuantity ?? "--"}` },
     { key: "value", label: `Order value within ₹${limits.maxOrderValue.toLocaleString("en-IN")}`, passed: orderValue <= limits.maxOrderValue, detail: `₹${orderValue.toLocaleString("en-IN")}` },
     { key: "structure", label: "Stop below entry and target above entry", passed: ticket.stopLoss > 0 && ticket.stopLoss < ticket.limitPrice && ticket.target > ticket.limitPrice, detail: `SL ₹${ticket.stopLoss} · entry ≤ ₹${ticket.limitPrice} · target ₹${ticket.target}` },
-    { key: "rr", label: `Reward at least ${limits.minRewardRisk}× risk after charges`, passed: rewardRisk >= limits.minRewardRisk, detail: `${rewardRisk}:1` },
+    // Trades that exit on the index (Sweep Reversal) are judged on the index plan; the premium figure is shown too.
+    indexPlan
+      ? { key: "rr", label: `Reward at least ${limits.minRewardRisk}× risk on the index plan (exits are on the index)`, passed: indexPlan.rewardRisk >= limits.minRewardRisk, detail: `${indexPlan.rewardRisk}:1 on the index · ${rewardRisk}:1 on the premium after charges` }
+      : { key: "rr", label: `Reward at least ${limits.minRewardRisk}× risk after charges`, passed: rewardRisk >= limits.minRewardRisk, detail: `${rewardRisk}:1` },
     { key: "daily_loss", label: `Daily loss budget (₹${limits.maxDailyLoss.toLocaleString("en-IN")}) not exceeded`, passed: lossUsed + maxLoss <= limits.maxDailyLoss, detail: `used ₹${round2(lossUsed)} + this trade ₹${maxLoss}` },
     { key: "trades", label: `Fewer than ${limits.maxTradesPerDay} live trades today`, passed: state.tradesToday < limits.maxTradesPerDay, detail: `${state.tradesToday} taken` },
     { key: "open", label: `Fewer than ${limits.maxOpenPositions} open live position(s)`, passed: state.openPositions.length < limits.maxOpenPositions, detail: `${state.openPositions.length} open` },
@@ -249,11 +260,43 @@ export class LiveTradingService {
       built.ticket = { ...built.ticket, stopLoss: prices.stop, ...(prices.target !== null ? { target: prices.target } : {}) };
     }
     const [state, brokerHealthy] = await Promise.all([this.state(), this.healthy()]);
-    const evaluation = evaluateTicket(built.ticket, built.instrument, built.ltp, state, config, now, brokerHealthy, autoEntryWindow(input.strategy, config, this.deps.env));
+    const underlying = input.trailRule === "UNDERLYING" ? input.underlyingLevels : undefined;
+    if (input.trailRule === "UNDERLYING" && !(underlying && underlying.stop > 0 && Number.isFinite(underlying.rewardRisk))) return { ok: false as const, status: 400, error: "Index-level stop and plan are required for an index-managed trade" };
+    if (underlying && !this.deps.spot) return { ok: false as const, status: 503, error: "No live index quote source: an index-managed trade cannot be monitored" };
+    const evaluation = evaluateTicket(built.ticket, built.instrument, built.ltp, state, config, now, brokerHealthy, autoEntryWindow(input.strategy, config, this.deps.env), underlying ? { rewardRisk: underlying.rewardRisk } : undefined);
     const failed = evaluation.checks.filter((check) => !check.passed);
     if (failed.length) return { ok: false as const, status: 403, error: `Live checks failed at ${arm.lots} lot(s): ${failed.map((check) => `${check.label} (${check.detail})`).join("; ")}`, checks: evaluation.checks };
     if (!claimLiveSetup(input.setupId, now)) return { ok: false as const, status: 409, error: "This setup was already sent to Groww" };
-    return this.execute(built.ticket, { strategy: `LIVE_AUTO_${input.strategy}`, label: `auto · ${input.strategy}`, multiples: input.premiumMultiples, setupId: input.setupId, partialMultiple: money ? undefined : input.partialMultiple, trailRule: money ? undefined : input.trailRule, moneyTrail: money });
+    return this.execute(built.ticket, { strategy: `LIVE_AUTO_${input.strategy}`, label: `auto · ${input.strategy}`, multiples: input.premiumMultiples, setupId: input.setupId, partialMultiple: money || underlying ? undefined : input.partialMultiple, trailRule: underlying ? "UNDERLYING" : money ? undefined : input.trailRule, moneyTrail: underlying ? undefined : money, underlyingLevels: underlying });
+  }
+
+  /**
+   * Move an index-managed trade's index stop (and optionally its target): tighten only (up for a CALL,
+   * down for a PUT). The strategy calls this on completed candles (breakeven at +1R, ATR trail).
+   */
+  async adjustUnderlyingStop(orderId: string, input: { stop: number; stage: string; target?: number }) {
+    await this.hydrate();
+    const order = monitor.positions.get(orderId);
+    const levels = order?.underlyingLevels;
+    if (!order || !isOpen(order) || order.trailRule !== "UNDERLYING" || !levels) return { changed: false, order: order ?? null };
+    const call = levels.direction !== "PUT";
+    const stop = round2(input.stop);
+    const tighter = call ? stop > levels.stop : stop < levels.stop;
+    const target = input.target !== undefined && input.target > 0 ? round2(input.target) : levels.target;
+    if (!tighter && target === levels.target) return { changed: false, order };
+    order.underlyingLevels = { ...levels, stop: tighter ? stop : levels.stop, target };
+    if (tighter) { order.trailStage = input.stage; if (!order.trailingActivatedAt) order.trailingActivatedAt = new Date(this.deps.now()).toISOString(); }
+    order.updatedAt = new Date(this.deps.now()).toISOString();
+    await this.deps.store.save(order);
+    return { changed: true, order };
+  }
+
+  /** One live order by id (open ones from the monitor, others from the store). */
+  async order(orderId: string): Promise<OrderRecord | null> {
+    await this.hydrate();
+    const open = monitor.positions.get(orderId);
+    if (open) return open;
+    return (await this.deps.store.listLive()).find((order) => order.id === orderId) ?? null;
   }
 
   /** Arm automatic live orders for one strategy at an exact lot size, today only (PIN required). */
@@ -278,7 +321,7 @@ export class LiveTradingService {
     return { ok: true as const, status: 200, arm: null };
   }
 
-  private async execute(ticket: LiveTicket, how: { strategy: string; label: string; multiples?: { stop: number; target: number }; setupId?: string; partialMultiple?: number; trailRule?: "SNIPER"; moneyTrail?: MoneyTrailConfig }) {
+  private async execute(ticket: LiveTicket, how: { strategy: string; label: string; multiples?: { stop: number; target: number }; setupId?: string; partialMultiple?: number; trailRule?: "SNIPER" | "UNDERLYING"; moneyTrail?: MoneyTrailConfig; underlyingLevels?: AutoPlaceInput["underlyingLevels"] }) {
     const reference = referenceId();
     const placed = await this.deps.broker.placeOrder({ referenceId: reference, symbol: ticket.symbol, quantity: ticket.quantity, side: "BUY", orderType: "LIMIT", price: ticket.limitPrice, exchange: ticket.exchange, segment: "FNO", product: "MIS" });
     const createdAt = new Date(this.deps.now()).toISOString();
@@ -310,7 +353,9 @@ export class LiveTradingService {
     // Sniper staged trail: breakeven = the fill + round-trip charges per unit.
     const trail = how.trailRule === "SNIPER"
       ? { trailRule: "SNIPER", trailStage: "INITIAL", trailCostPerUnit: round2(estimateCharges(entry, entry, fill.filled, ticket.exchange) / Math.max(fill.filled, 1)) }
-      : {};
+      : how.trailRule === "UNDERLYING" && how.underlyingLevels
+        ? { trailRule: "UNDERLYING", trailStage: "INITIAL", underlyingLevels: { direction: how.underlyingLevels.direction, entry: how.underlyingLevels.entry, stop: how.underlyingLevels.stop, initialStop: how.underlyingLevels.stop, target: how.underlyingLevels.target } }
+        : {};
     const money = how.moneyTrail ? { moneyTrail: how.moneyTrail, trailStage: "INITIAL" } : {};
     const order: OrderRecord = { ...base, ...partial, ...trail, ...money, brokerOrderId: placed.value.brokerOrderId, status: "OPEN", quantity: fill.filled, price: entry, stopLoss: stopPrice, initialStopLoss: stopPrice, target: targetPrice, highWaterMark: entry, currentPrice: entry, pnl: 0, pnlPercent: 0, quoteSource: "Groww live fill" };
     monitor.positions.set(order.id, order);
@@ -590,6 +635,12 @@ export class LiveTradingService {
       monitor.lastTickAt = new Date(this.deps.now()).toISOString();
       const config = this.config();
       const clock = istClock(this.deps.now());
+      // Index prices for index-managed trades, read once per tick per index.
+      const spots = new Map<string, number | null>();
+      const spotOf = async (underlying: string) => {
+        if (!spots.has(underlying)) spots.set(underlying, this.deps.spot ? await this.deps.spot(underlying).catch(() => null) : null);
+        return spots.get(underlying) ?? null;
+      };
       for (const order of Array.from(monitor.positions.values())) {
         if (!isOpen(order) || monitor.exiting.has(order.id)) continue;
         const ltp = await this.deps.ltp(order.symbol, order.exchange === "BSE" ? "BSE" : "NSE").catch(() => null);
@@ -625,6 +676,9 @@ export class LiveTradingService {
             stop = Math.max(stop, tickDown(next.stop, tick));
             if (next.stage !== order.trailStage) order.trailStage = next.stage;
           }
+        } else if (order.trailRule === "UNDERLYING") {
+          // Index-managed (Sweep Reversal): the premium stop stays where it was placed (the Groww backstop);
+          // breakeven and trailing happen on the index level (adjustUnderlyingStop).
         } else {
           if (trailing && highWater >= entry + risk) stop = Math.max(stop, round2(breakeven));
           if (trailing && highWater >= entry + 1.5 * risk) stop = Math.max(stop, round2(highWater - risk));
@@ -653,7 +707,19 @@ export class LiveTradingService {
         const stopReason = order.moneyTrail ? (order.trailStage === "TRAILING" ? "MONEY_TRAIL_STOP" : "MONEY_STOP_LOSS") : order.trailRule === "SNIPER" && order.trailStage && order.trailStage !== "INITIAL"
           ? (order.trailStage === "BREAKEVEN" ? "BREAKEVEN_STOP" : order.trailStage === "LOCKED" ? "LOCKED_PROFIT_STOP" : "TRAILING_STOP")
           : stop > initialStop ? "TRAILING_STOP" : "STOP_LOSS";
-        const reason = config.killSwitch ? "KILL_SWITCH" : clock.minute >= config.squareOffMinute ? "SQUARE_OFF_1515" : ltp >= Number(order.target) ? (order.moneyTrail ? "MONEY_TARGET" : order.trailRule === "SNIPER" ? "TARGET_2X" : "TARGET") : stopHit ? stopReason : null;
+        // Index-managed exits: the index stop (initial / breakeven / trail) and the index target.
+        let indexReason: string | null = null;
+        const levels = order.trailRule === "UNDERLYING" ? order.underlyingLevels : undefined;
+        if (levels && order.underlying) {
+          const spot = await spotOf(order.underlying);
+          const call = levels.direction !== "PUT";
+          if (spot && spot > 0) {
+            if (call ? spot <= levels.stop : spot >= levels.stop) indexReason = order.trailStage === "TRAILING" ? "UNDERLYING_TRAIL_STOP" : order.trailStage === "BREAKEVEN" ? "UNDERLYING_BREAKEVEN_STOP" : "UNDERLYING_STOP";
+            else if (levels.target > 0 && (call ? spot >= levels.target : spot <= levels.target)) indexReason = "UNDERLYING_TARGET";
+          }
+        }
+        const premiumTarget = levels ? null : ltp >= Number(order.target) ? (order.moneyTrail ? "MONEY_TARGET" : order.trailRule === "SNIPER" ? "TARGET_2X" : "TARGET") : null;
+        const reason = config.killSwitch ? "KILL_SWITCH" : clock.minute >= config.squareOffMinute ? "SQUARE_OFF_1515" : indexReason ?? premiumTarget ?? (stopHit ? (levels ? "PREMIUM_STOP" : stopReason) : null);
         if (reason) await this.exit(order.id, reason, undefined, false);
       }
       if (monitor.ticks % RECONCILE_EVERY_TICKS === 0 && monitor.positions.size) await this.reconcile();

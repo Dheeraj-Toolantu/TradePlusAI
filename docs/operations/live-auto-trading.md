@@ -1,8 +1,9 @@
 # Live auto-trading (real money, Groww, intraday)
 
-Confirmed **NIFTY Sniper**, **VWAP-EMA**, or PDL-BF setups can be bought on Groww automatically,
-intraday (product **MIS**), at **exactly** the number of lots you arm. Off by default. For PDL-BF,
-only trade 1 (5-minute confirmation) can go live; trade 2 (1-minute confirmation) stays paper.
+Confirmed **NIFTY Sniper**, **VWAP-EMA**, PDL-BF or **NIFTY Sweep Reversal** setups can be bought on
+Groww automatically, intraday (product **MIS**), at **exactly** the number of lots you arm. Off by
+default. For PDL-BF, only trade 1 (5-minute confirmation) can go live; trade 2 (1-minute confirmation)
+stays paper.
 
 ## 1. Server switches (environment; none can be set from the browser)
 
@@ -76,6 +77,22 @@ show setups later than the live cutoff; a confirmed signal alone does not bypass
   breakeven + charges at **1.25×** the fill, **1.2× locked at 1.5×**, then **0.2× the fill under the
   best premium from 1.75×**, exit at **2×** (`TARGET_2X`). Each new stop is rounded down to the tick
   and the Groww SL-M is moved to it. VWAP-EMA live trades keep the R trail.
+
+* **NIFTY Sweep Reversal** live trades exit on the **NIFTY level**, like the paper strategy:
+  * The Groww SL-M stays at the strategy's **premium stop** (the protective backstop); it is not trailed.
+  * The server monitor (every 2 s) exits when NIFTY reaches the NIFTY stop (`UNDERLYING_STOP`,
+    `UNDERLYING_BREAKEVEN_STOP`, `UNDERLYING_TRAIL_STOP`) or the NIFTY target (`UNDERLYING_TARGET`).
+    The premium target does not exit. If the NIFTY quote is unavailable, the premium stop still protects
+    (`PREMIUM_STOP`).
+  * The strategy moves the NIFTY stop on completed 5-minute candles: breakeven at +1R, then 2× ATR
+    from +1.5R, never loosened. It exits at its 15:15 end-of-day time, and the 15:15 square-off also applies.
+  * The **reward:risk** live check uses the NIFTY plan (the strategy requires ≥ 2R on NIFTY; exits
+    are on NIFTY), shown next to the premium figure. Daily loss and max loss still use the **premium
+    stop** with charges.
+  * The armed lots must fit the strategy's own risk budget (₹ max risk per trade, reduced in high VIX).
+    If they do not, the trade is refused, never resized.
+  * One Sweep Reversal position at a time, paper or live. Its daily trade, loss and consecutive-loss
+    limits count both.
 
 * **P&L stop & trail (₹)** (scalper desk ⚙ Controls; paper and live): when switched on it replaces
   the strategy's stop, trail, target and partial booking for new trades. Example: stop loss ₹500,

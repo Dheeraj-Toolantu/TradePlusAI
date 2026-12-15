@@ -11,6 +11,11 @@ import { getScalper } from "../scalper-instance";
 import { ensureScalperMonitor } from "../scalper-monitor";
 import { parallelIgnoreRules } from "../vwap-auto-trader";
 import { firestoreSweepStore, type SweepStore } from "./store";
+import { liveAutoArm } from "../live/auto-arm";
+import { readLiveConfig } from "../live/config";
+import { liveService } from "../live/default-deps";
+import type { AutoPlaceInput } from "../live/service";
+import type { OrderRecord } from "../firestore-orders";
 
 /**
  * Live runner for NIFTY Sweep Reversal (SWEEP_REV), paper execution on the Smart Scalper.
@@ -23,7 +28,11 @@ import { firestoreSweepStore, type SweepStore } from "./store";
  *     only), the strategy's own end-of-day exit; the Scalper monitor exits on the NIFTY level;
  *  4. for an ENTRY_READY candidate (and only with `place`): daily limits, cooldown, one position at a time,
  *     then the VIX / Greeks strike selection, a chain refresh with re-selection right before the order, and
- *     a paper BUY on the Scalper. Nothing goes to a broker.
+ *     a paper BUY on the Scalper.
+ *  5. LIVE: only when the trader armed SWEEP_REV for live auto-trading today (PIN, exact lots) and every
+ *     server live switch is on, the order goes to Groww instead (MIS, exactly the armed lots, refused rather
+ *     than resized). The live service keeps a Groww stop on the premium and exits on the NIFTY stop / target;
+ *     this runner moves the NIFTY stop (breakeven / ATR trail) and exits at the strategy's end-of-day time.
  */
 
 export type ChainRow = ScalperContract & { gamma?: number; vega?: number; freezeQuantity?: number };
@@ -35,6 +44,12 @@ export type SweepDeps = {
   now(): number;
   safety(): { blocked: string | null };
   store: SweepStore;
+  /** Real money: the lots armed for SWEEP_REV today, or null (paper). */
+  liveArm?(): { lots: number } | null;
+  placeLive?(input: AutoPlaceInput): Promise<{ ok: true; order: OrderRecord } | { ok: false; error: string }>;
+  liveOrder?(id: string): Promise<OrderRecord | null>;
+  adjustLive?(id: string, input: { stop: number; stage: string }): Promise<{ changed: boolean }>;
+  exitLive?(id: string, reason: string): Promise<{ ok: boolean; error?: string }>;
 };
 export type SweepSettings = { strategy: SweepConfig; selector: SelectorConfig };
 export type SweepDecision = { at: string; id: string; direction?: string; tags?: string[]; status: "ACCEPTED" | "REJECTED" | "WAITING" | "BLOCKED" | "EXITED" | "INFO"; code: string | null; text: string };
@@ -44,9 +59,11 @@ export type SweepJournalEntry = {
   underlying: { entry: number; stop: number; initialStop: number; target: number; risk: number; rewardRisk: number | null; availableMove: number | null; availableMoveAtr: number | null; atr: number; obstacle: string | null; level: number; reference: string; sweepExtreme: number | null; sweepRatio: number | null; signalTime: string | null };
   option: { symbol: string; strike: number; optionType: "CE" | "PE"; expiry: string; lots: number; quantity: number; entryPrice: number; premiumStop: number; premiumTarget: number; maxLoss: number };
   selection: { regime: string | null; vix: number | null; deltaBand: [number, number] | null; objective: string; reason: string; selected: unknown; candidates: unknown[]; refreshedSymbolChanged: boolean };
+  /** True for a real-money Groww order (tradeId = the live order id). */
+  live?: boolean;
   exitTime?: string; exitPrice?: number; exitReason?: string; netPnl?: number; underlyingStage?: string;
 };
-export type SweepRunResult = { placed: boolean; waiting: boolean; blockedByOpenTrade?: boolean; error?: string; summary: string; position?: PositionView; reasons?: string[] };
+export type SweepRunResult = { placed: boolean; waiting: boolean; blockedByOpenTrade?: boolean; error?: string; summary: string; position?: PositionView; reasons?: string[]; live?: boolean; order?: OrderRecord };
 
 type State = {
   deps: SweepDeps | null; origin: string; settings: SweepSettings; loaded: boolean; history: Array<{ at: string; settings: SweepSettings }>;
@@ -85,6 +102,18 @@ function defaultDeps(): SweepDeps {
     now: () => Date.now(),
     safety: () => { const safety = readSafeModeState(); return { blocked: safety.killSwitch ? `KILL_SWITCH_ACTIVE: ${safety.killSwitchReason}` : safety.safeMode ? `SAFE_MODE_ACTIVE: ${safety.safeModeReason}` : null }; },
     store: firestoreSweepStore,
+    liveArm: () => {
+      const live = readLiveConfig();
+      const arm = live.enabled && live.autoEnabled ? liveAutoArm(Date.now()) : null;
+      return arm && arm.strategy === "SWEEP_REV" ? { lots: arm.lots } : null;
+    },
+    placeLive: async (input) => {
+      const result = await liveService().autoPlace(input);
+      return result.ok ? { ok: true, order: result.order } : { ok: false, error: String(result.error ?? "refused") };
+    },
+    liveOrder: (id) => liveService().order(id),
+    adjustLive: async (id, input) => ({ changed: (await liveService().adjustUnderlyingStop(id, input)).changed }),
+    exitLive: async (id, reason) => { const result = await liveService().exit(id, reason, undefined, false); return result.ok ? { ok: true } : { ok: false, error: String(result.error ?? "exit failed") }; },
   };
 }
 const deps = () => (state.deps ??= defaultDeps());
@@ -140,6 +169,7 @@ const optionRows = (chain: ChainSnapshot): OptionRow[] => chain.contracts.map((r
 
 /** Underlying management of open SWEEP_REV trades: breakeven / ATR trail (tighten only) and the EOD exit. */
 async function manageOpen(evaluation: Evaluation | null, candles: Candle[], chain: ChainSnapshot | null, now: number) {
+  await manageLive(evaluation, candles, now);
   const scalper = getScalper();
   const open = (await scalper.snapshot()).positions.filter((position) => position.status === "OPEN" && position.trail?.rule === RULE);
   if (!open.length) return;
@@ -168,6 +198,57 @@ async function manageOpen(evaluation: Evaluation | null, candles: Candle[], chai
       decide({ id: `MANAGE:${position.id}`, status: "INFO", code: null, direction: entry.direction, text: `${position.label}: NIFTY stop ${entry.underlying.stop} (${stage.toLowerCase()}) · ${managed.note}` });
     }
   }
+}
+
+/** Closed live order -> journal row (exit, P&L) and the cooldown. */
+function closeLiveEntry(entry: SweepJournalEntry, order: OrderRecord) {
+  const update = { status: "CLOSED" as const, exitTime: order.exitAt ?? new Date(deps().now()).toISOString(), exitPrice: Number(order.exitPrice ?? 0), exitReason: String(order.exitReason ?? "EXIT"), netPnl: round2(Number(order.realizedPnl ?? 0)) };
+  Object.assign(entry, update);
+  state.lastExitAt = Date.parse(update.exitTime) || deps().now();
+  void deps().store.saveJournal(entry.tradeId, update, true).catch(() => undefined);
+  decide({ id: `EXIT:${entry.tradeId}`, direction: entry.direction, tags: entry.tags, status: "EXITED", code: null, text: `LIVE ${entry.option.symbol} exited (${update.exitReason}) @ ₹${update.exitPrice}: net ₹${update.netPnl}` });
+}
+
+/** Live (Groww) Sweep Reversal trades: sync exits, move the NIFTY stop on completed candles, end-of-day exit. */
+async function manageLive(evaluation: Evaluation | null, candles: Candle[], now: number) {
+  const open = [...state.journal.values()].filter((entry) => entry.live && entry.status === "OPEN");
+  if (!open.length || !deps().liveOrder) return;
+  const config = state.settings.strategy;
+  const cutoff = lastCompletedStart(now);
+  for (const entry of open) {
+    const order = await deps().liveOrder!(entry.tradeId).catch(() => null);
+    if (!order) continue;
+    if (order.status !== "OPEN" && order.status !== "FILLED") { closeLiveEntry(entry, order); continue; }
+    if (istMinutesOf(now) >= config.exitMinutes) {
+      const result = await deps().exitLive?.(entry.tradeId, `EOD_EXIT_${minutesToHhmm(config.exitMinutes).replace(":", "_")}`);
+      decide({ id: `EOD:${entry.tradeId}`, status: result?.ok ? "EXITED" : "BLOCKED", code: null, text: result?.ok ? `LIVE end-of-day exit at ${minutesToHhmm(config.exitMinutes)} IST: ${entry.option.symbol}` : `LIVE end-of-day exit of ${entry.option.symbol} failed: ${result?.error ?? "no exit route"} — exit it in the Groww app` });
+      const after = await deps().liveOrder!(entry.tradeId).catch(() => null);
+      if (after && after.status !== "OPEN" && after.status !== "FILLED") closeLiveEntry(entry, after);
+      continue;
+    }
+    const levels = order.underlyingLevels;
+    if (!evaluation?.ok || !levels || !deps().adjustLive) continue;
+    const opened = Date.parse(entry.entryTime);
+    const since = candles.filter((candle) => candle.time >= Math.floor(opened / 300_000) * 300_000 && candle.time <= cutoff);
+    const managed = manageUnderlyingStop({ direction: entry.direction, entry: entry.underlying.entry, initialStop: entry.underlying.initialStop, currentStop: levels.stop, candlesSinceEntry: since, atr: evaluation.snapshot.atr, config });
+    const stage = managed.stage === "TRAILING" ? "TRAILING" : managed.stage === "BREAKEVEN" ? "BREAKEVEN" : "INITIAL";
+    const result = await deps().adjustLive(entry.tradeId, { stop: managed.stop, stage }).catch(() => ({ changed: false }));
+    if (result.changed) {
+      entry.underlying.stop = managed.stop;
+      entry.underlyingStage = stage;
+      void deps().store.saveJournal(entry.tradeId, { underlying: entry.underlying, underlyingStage: stage }, true).catch(() => undefined);
+      decide({ id: `MANAGE:${entry.tradeId}`, status: "INFO", code: null, direction: entry.direction, text: `LIVE ${entry.option.symbol}: NIFTY stop ${managed.stop} (${stage.toLowerCase()}) · ${managed.note}` });
+    }
+  }
+}
+
+/** Today's Sweep Reversal results across paper and live (the strategy's daily limits count both). */
+function journalStats() {
+  const today = [...state.journal.values()].filter((entry) => entry.tradingDate === state.date).sort((a, b) => Date.parse(a.entryTime) - Date.parse(b.entryTime));
+  const closed = today.filter((entry) => entry.status === "CLOSED");
+  let consecutiveLosses = 0;
+  for (const entry of closed) consecutiveLosses = (entry.netPnl ?? 0) < 0 ? consecutiveLosses + 1 : 0;
+  return { trades: today.length, realized: round2(closed.reduce((sum, entry) => sum + (entry.netPnl ?? 0), 0)), consecutiveLosses, openLive: today.find((entry) => entry.live && entry.status === "OPEN") ?? null };
 }
 
 /**
@@ -221,7 +302,10 @@ export async function runSweepReversal(underlying: string, options: { place: boo
   const minutes = istMinutesOf(now);
   if (minutes < config.entryStartMinutes || minutes >= config.entryEndMinutes) return block("REJ_OUTSIDE_WINDOW", `Outside the entry window ${minutesToHhmm(config.entryStartMinutes)}-${minutesToHhmm(config.entryEndMinutes)} IST`);
   const scalper = getScalper();
-  const stats = await scalper.ruleStats(RULE);
+  const paperStats = await scalper.ruleStats(RULE);
+  const journal = journalStats();
+  // Paper and live trades both count; the stricter view wins.
+  const stats = { trades: Math.max(paperStats.trades, journal.trades), realized: Math.min(paperStats.realized, journal.realized), consecutiveLosses: Math.max(paperStats.consecutiveLosses, journal.consecutiveLosses) };
   if (stats.trades >= config.maxTradesPerDay) return block("REJ_DAILY_LIMIT", `Daily trade limit reached (${stats.trades}/${config.maxTradesPerDay})`);
   if (stats.realized <= -config.maxDailyLoss) return block("REJ_DAILY_LIMIT", `Daily loss limit reached (₹${-stats.realized} of ₹${config.maxDailyLoss})`);
   if (stats.consecutiveLosses >= config.maxConsecutiveLosses) return block("REJ_DAILY_LIMIT", `${stats.consecutiveLosses} consecutive losses today (max ${config.maxConsecutiveLosses})`);
@@ -230,6 +314,7 @@ export async function runSweepReversal(underlying: string, options: { place: boo
   const ignore = parallelIgnoreRules("SWEEP_REV");
   const other = await scalper.currentEngineTrade((position) => !(position.trail && ignore.includes(position.trail.rule)));
   if (other) return block("REJ_DAILY_LIMIT", `A trade is already open (BUY ${other.label}): Sweep Reversal waits until it exits (no automatic reversal)`, { blockedByOpenTrade: true });
+  if (journal.openLive) return block("REJ_DAILY_LIMIT", `A LIVE Sweep Reversal trade is open (${journal.openLive.option.symbol}): no new entry until it exits`, { blockedByOpenTrade: true });
 
   const candidate = ready[0];
   for (const item of ready.slice(1)) decide({ id: item.candidateId, direction: item.direction, tags: item.tags, status: "BLOCKED", code: null, text: `Skipped: ${candidate.families.join(" + ")} has the better reward/risk (one position at a time)` });
@@ -264,6 +349,8 @@ export async function runSweepReversal(underlying: string, options: { place: boo
   const premiumTarget = Math.max(pick.premiumTarget, round2(entryPrice + tick));
   const feas = candidate.feasibility;
   const name = candidate.families.join(" + ");
+  const arm = deps().liveArm?.() ?? null;
+  if (arm) return placeLiveTrade({ arm, candidate, pick, row, refreshed, first, second, changed, premiumTarget, name });
   const plan: ScalperPlan = {
     kind: "SCALP", side: candidate.direction === "CALL" ? "CE" : "PE",
     legs: [{ symbol: row.symbol, contract: row.contract, strike: row.strike, side: "BUY", price: entryPrice, valuation: valueOption(row, refreshed.spot) }],
@@ -302,6 +389,52 @@ export async function runSweepReversal(underlying: string, options: { place: boo
   const summary = `Sweep Reversal ${name}: BUY ${row.symbol} × ${position.quantity} @ ₹${position.entry} · NIFTY entry ${feas.entry}, SL ${feas.stop}, target ${feas.target} (${feas.rewardRisk}R) · premium SL ₹${position.stop} · ${second.regime} VIX ${state.vix?.value ?? "n/a"}${changed ? ` · re-ranked on refresh (was ${first.selected.symbol})` : ""}`;
   decide({ id: candidate.candidateId, direction: candidate.direction, tags: candidate.tags, status: "ACCEPTED", code: null, text: summary });
   return { placed: true, waiting: false, summary, position };
+}
+
+type Picked = NonNullable<SelectionResult["selected"]>;
+/**
+ * Real money: the confirmed setup goes to Groww at EXACTLY the armed lots. If the strategy's risk budget
+ * cannot carry that size the trade is refused (never resized); the live service then applies every live
+ * limit (daily loss, trades, open positions, order value, reward:risk) and places the Groww stop.
+ */
+async function placeLiveTrade(input: { arm: { lots: number }; candidate: Candidate; pick: Picked; row: ChainRow; refreshed: ChainSnapshot; first: SelectionResult; second: SelectionResult; changed: boolean; premiumTarget: number; name: string }): Promise<SweepRunResult> {
+  const { arm, candidate, pick, row, first, second, changed, premiumTarget, name } = input;
+  const config = state.settings.strategy;
+  const feas = candidate.feasibility;
+  const lossPerLot = pick.lots > 0 ? pick.maxLoss / pick.lots : Infinity;
+  const budget = second.riskBudget;
+  if (arm.lots * lossPerLot > budget + 0.01) {
+    const text = `LIVE refused: ${arm.lots} armed lot(s) of ${pick.symbol} risk ₹${round2(arm.lots * lossPerLot)} at the stop, above the ₹${budget} budget (${second.regime} VIX) — nothing resized`;
+    decide({ id: candidate.candidateId, direction: candidate.direction, tags: candidate.tags, status: "REJECTED", code: "REJ_RISK_TOO_HIGH", text });
+    return { placed: false, waiting: false, error: text, summary: "" };
+  }
+  if (!deps().placeLive) return { placed: false, waiting: false, error: "No live order route", summary: "" };
+  const result = await deps().placeLive!({
+    symbol: row.symbol, lots: arm.lots, stopLoss: pick.premiumStop, target: premiumTarget, strategy: "SWEEP_REV", setupId: candidate.candidateId,
+    source: `AUTO Sweep Reversal NIFTY`, trailRule: "UNDERLYING",
+    underlyingLevels: { direction: candidate.direction, entry: feas.entry, stop: feas.stop, target: config.exitAtTarget ? feas.target! : 0, rewardRisk: feas.rewardRisk ?? 0 },
+  });
+  if (!result.ok) {
+    const error = "error" in result ? result.error : "refused";
+    decide({ id: candidate.candidateId, direction: candidate.direction, tags: candidate.tags, status: "REJECTED", code: null, text: `LIVE order not placed: ${error}` });
+    return { placed: false, waiting: false, error: `LIVE order not placed: ${error}`, summary: "" };
+  }
+  const order = result.order;
+  const entry: SweepJournalEntry = {
+    tradeId: order.id, candidateId: candidate.candidateId, setupIds: candidate.setupIds, tradingDate: state.date, configVersion: config.version, direction: candidate.direction, families: candidate.families, tags: candidate.tags, confluence: candidate.confluence,
+    entryTime: order.createdAt, status: "OPEN", live: true,
+    underlying: {
+      entry: feas.entry, stop: feas.stop, initialStop: feas.stop, target: feas.target!, risk: feas.risk, rewardRisk: feas.rewardRisk, availableMove: feas.availableMove, availableMoveAtr: feas.availableMoveAtr, atr: feas.atr, obstacle: feas.obstacle ? `${feas.obstacle.label} ${feas.obstacle.price}` : null,
+      level: candidate.setup.reference.level, reference: candidate.setup.reference.source, sweepExtreme: candidate.setup.sweepExtreme, sweepRatio: candidate.setup.sweepRatio, signalTime: candidate.setup.signal ? new Date(candidate.setup.signal.time).toISOString() : null,
+    },
+    option: { symbol: row.symbol, strike: row.strike, optionType: candidate.direction === "CALL" ? "CE" : "PE", expiry: row.expiry, lots: arm.lots, quantity: order.quantity, entryPrice: order.price, premiumStop: Number(order.stopLoss ?? pick.premiumStop), premiumTarget: Number(order.target ?? premiumTarget), maxLoss: round2(arm.lots * lossPerLot) },
+    selection: { regime: second.regime, vix: state.vix?.value ?? null, deltaBand: second.deltaBand, objective: second.objective, reason: second.reason, selected: pick, candidates: second.candidates, refreshedSymbolChanged: changed },
+  };
+  state.journal.set(entry.tradeId, entry);
+  void deps().store.saveJournal(entry.tradeId, entry as unknown as Record<string, unknown>).catch((error: unknown) => console.warn("Sweep Reversal journal write failed:", error instanceof Error ? error.message : error));
+  const summary = `LIVE Sweep Reversal ${name}: BUY ${row.symbol} × ${order.quantity} @ ₹${order.price} (Groww MIS, ${arm.lots} lot(s)) · NIFTY entry ${feas.entry}, SL ${feas.stop}, target ${feas.target} (${feas.rewardRisk}R) · Groww premium SL ₹${order.stopLoss} · ${second.regime} VIX ${state.vix?.value ?? "n/a"}${changed ? ` · re-ranked on refresh (was ${first.selected?.symbol})` : ""}`;
+  decide({ id: candidate.candidateId, direction: candidate.direction, tags: candidate.tags, status: "ACCEPTED", code: null, text: summary });
+  return { placed: true, waiting: false, summary, live: true, order };
 }
 
 /** Exit fills from the scalper complete the journal row (FR-15) and start the cooldown. */
