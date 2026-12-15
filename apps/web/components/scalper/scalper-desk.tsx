@@ -67,7 +67,7 @@ function usePremiumBars(contract: ScalperChainRow | null, setBars: (value: Chart
   useEffect(() => { if (premium > 0) setBars((current) => foldTick(current, premium, 1)); }, [premium]);
 }
 
-function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, onAutoChange, refreshSignal = 0, vwapScalp = null, onPlaceVwapScalp, vwapAuto = null, pinnedElsewhere = null, signalStrategy = "VWAP_EMA_SCALP", onSignalStrategyChange, pdlBf = null, onSettingsChange, realPositions = [], onLiveModify, onLiveExit, liveMode = null }: {
+function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, onAutoChange, refreshSignal = 0, vwapScalp = null, onPlaceVwapScalp, vwapAuto = null, pinnedElsewhere = null, signalStrategy = "VWAP_EMA_SCALP", onSignalStrategyChange, pdlBf = null, sweepRev = null, onSettingsChange, realPositions = [], onLiveModify, onLiveExit, liveMode = null }: {
   symbol: string;
   onSymbolChange: (next: string) => void;
   chain: ScalperChainRow[];
@@ -94,6 +94,11 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
    * index, and the desk's own engines place nothing.
    */
   pdlBf?: { selected: boolean; onSelect: () => void; onLeave: () => void; auto: { enabled: boolean; status: string; onChange: (enabled: boolean) => void } | null } | null;
+  /**
+   * NIFTY Sweep Reversal (PDL / PDH / previous 4H sweep reversal, VIX + Greeks strike) runs on the server
+   * like PDL-BF: when selected, Automatic is its server auto-execute (NIFTY, paper only).
+   */
+  sweepRev?: { selected: boolean; onSelect: () => void; onLeave: () => void; auto: { enabled: boolean; status: string; onChange: (enabled: boolean) => void } | null } | null;
   /** The desk's limits changed (e.g. the sniper lots): the algo page passes them to the server auto-trader. */
   onSettingsChange?: (settings: ScalperSettings) => void;
   /** REAL-MONEY Groww positions (the algo page's live status), shown first on the right panel. */
@@ -112,10 +117,13 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   const [engineOn, setEngineOn] = useState(false);
   // Which strategy the engine trades: the VWAP-EMA scalper (all 9 criteria) or the level scalper.
   const [engineStrategy, setEngineStrategy] = useState<EngineStrategy>("VWAP_EMA");
-  const pdlMode = Boolean(pdlBf?.selected);
+  const sweepMode = Boolean(sweepRev?.selected);
+  const pdlMode = Boolean(pdlBf?.selected) && !sweepMode;
+  // A server-run strategy (PDL-BF or Sweep Reversal): the desk's own engines place nothing.
+  const serverMode = pdlMode || sweepMode;
   const pdlIndex = ["NIFTY", "BANKNIFTY", "SENSEX"].includes(symbol);
   // Signal mode: entries come from the algo page's strategy (VWAP-EMA or NIFTY Sniper), placed via onPlaceVwapScalp.
-  const vwapMode = engineStrategy !== "LEVELS" && !pdlMode;
+  const vwapMode = engineStrategy !== "LEVELS" && !serverMode;
   const sniperMode = engineStrategy === "SNIPER";
   const signalName = sniperMode ? "NIFTY Sniper" : "VWAP-EMA";
   const auto = engineOn && tradeMode === "AUTOMATIC";
@@ -243,7 +251,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   useEffect(() => { fetch(`/api/scalper?symbol=${symbol}`, { cache: "no-store" }).then((response) => response.json()).then((data) => apply(data, true)).catch(() => undefined); }, [apply, symbol, refreshSignal]);
   // Server-side auto-execution places trades without this tab: while it is on, re-read the book every
   // 10 s (and on return to the tab) so a new position shows here with its SL, target and trail at once.
-  const autoServer = Boolean(vwapAuto?.enabled || (pdlMode && pdlBf?.auto?.enabled));
+  const autoServer = Boolean(vwapAuto?.enabled || (pdlMode && pdlBf?.auto?.enabled) || (sweepMode && sweepRev?.auto?.enabled));
   useEffect(() => {
     if (!autoServer) return;
     const read = () => { if (document.visibilityState === "visible") fetch(`/api/scalper?symbol=${symbol}`, { cache: "no-store" }).then((response) => response.json()).then((data) => apply(data, true)).catch(() => undefined); };
@@ -258,7 +266,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
     try {
       // In VWAP-EMA mode the level engine never enters (it still manages exits); entries come from
       // the VWAP-EMA scalper via onPlaceVwapScalp.
-      const { data } = await post({ action: "scan", spot, autoEntries: auto && !vwapMode && !pdlMode, settings, contracts: chain, bars: spotBarsRef.current.slice(-240) });
+      const { data } = await post({ action: "scan", spot, autoEntries: auto && !vwapMode && !serverMode, settings, contracts: chain, bars: spotBarsRef.current.slice(-240) });
       const before = state.positions.map((position) => position.id);
       apply(data, true);
       if (data.summary) setNotice(data.summary);
@@ -326,6 +334,8 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   }, [auto, placeVwap, vwapAuto, vwapMode, vwapScalp]);
   const vwapAutomatic = vwapMode && vwapAuto ? vwapAuto.enabled : tradeMode === "AUTOMATIC";
   const pdlAutomatic = Boolean(pdlMode && pdlBf?.auto?.enabled);
+  const sweepAutomatic = Boolean(sweepMode && sweepRev?.auto?.enabled);
+  const serverAutomatic = sweepMode ? sweepAutomatic : pdlAutomatic;
   const vwapReady = Boolean(vwapScalp?.confirmed && vwapScalp.setupId && !attempted.current.has(vwapScalp.setupId));
 
   const exit = useCallback(async (ids: string[] | "ALL") => {
@@ -499,7 +509,12 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
 
         <div className="scalper-engine-bar" role="group" aria-label="Auto option engine">
           <span className="algo-kicker">AUTO OPTION ENGINE · PAPER</span>
-          <select aria-label="Engine strategy" className="scalper-strategy" value={pdlMode ? "PDL_BF" : engineStrategy} onChange={(event) => {
+          <select aria-label="Engine strategy" className="scalper-strategy" value={sweepMode ? "SWEEP_REV" : pdlMode ? "PDL_BF" : engineStrategy} onChange={(event) => {
+            if (event.target.value === "SWEEP_REV") {
+              sweepRev?.onSelect();
+              setNotice("NIFTY Sweep Reversal: after every 5-minute close the server looks for a sweep of PDL / previous 4H low that reclaims (CALL) or of PDH / previous 4H high that rejects (PUT), above / below the 50 SMA and VWAP with volume; it enters when the next candle breaks the signal candle with 1.5 ATR of room and 2R, on the strike India VIX + Greeks pick. Stop beyond the sweep, breakeven at +1R, ATR trail from +1.5R, exit 15:15. Trade: Automatic turns its auto-execute on (NIFTY, paper).");
+              return;
+            }
             if (event.target.value === "PDL_BF") {
               pdlBf?.onSelect();
               setNotice("PDL-BF: after every 1-minute close the server places, on the best strike, trade 2 (3 lots, 1-minute close back above the previous-day / 4H low, scaled out) and trade 1 (1 lot, 5-minute close, R:R target) here. Trade: Automatic turns its auto-execute on for NIFTY, BANKNIFTY and SENSEX.");
@@ -508,21 +523,23 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
             const next = event.target.value as EngineStrategy;
             setEngineStrategy(next);
             if (next !== "LEVELS") onSignalStrategyChange?.(next === "SNIPER" ? "NIFTY_SNIPER" : "VWAP_EMA_SCALP");
-            else pdlBf?.onLeave();
+            else { pdlBf?.onLeave(); sweepRev?.onLeave(); }
             setNotice(next === "VWAP_EMA" ? "VWAP-EMA scalper: enters only when all 9 criteria (trend: VWAP + 9/21 EMA + ADX above 25; entry: VWAP + 5/9 EMA + ADX above 20 on the confirmation candle) and every V5 gate pass (the server re-checks). SL, target and a staged trail are set systematically."
               : next === "SNIPER" ? "NIFTY Sniper AI (NIFTY only): liquidity reversal, breakout expansion or trend continuation on 5m structure, 15m regime and a 1m trigger. Enters on a score of 60+/100 with every hard filter and V5 gate passing (including the premium sitting at a high-volume level); buys the CE/PE, stop 25% below the actual fill, 2x target, staged trail. Most sessions it returns NO TRADE — that is by design."
               : "Level scalper: CE at support rejections, PE at resistance rejections; spreads in volatile tape.");
           }}>
             {pdlBf ? <option value="PDL_BF">Strategy: PDL-BF (Prev Day / 4H Low)</option> : null}
+            {sweepRev ? <option value="SWEEP_REV">Strategy: NIFTY Sweep Reversal (PDL / PDH / 4H)</option> : null}
             <option value="VWAP_EMA">Strategy: VWAP-EMA scalper</option>
             <option value="SNIPER">Strategy: NIFTY Sniper AI</option>
             <option value="LEVELS">Strategy: Level scalper</option>
           </select>
-          {pdlMode ? null : <label className="scalper-switch scalper-switch-auto"><input type="checkbox" checked={engineOn} onChange={(event) => { setEngineOn(event.target.checked); setNotice(event.target.checked ? `Engine on (${tradeMode === "AUTOMATIC" ? "automatic: it places its own trades" : "manual: it signals, you take the trade"}). Scanning the 1m tape.` : "Engine off: open positions are still managed."); }} /><span /> Engine</label>}
+          {serverMode ? null : <label className="scalper-switch scalper-switch-auto"><input type="checkbox" checked={engineOn} onChange={(event) => { setEngineOn(event.target.checked); setNotice(event.target.checked ? `Engine on (${tradeMode === "AUTOMATIC" ? "automatic: it places its own trades" : "manual: it signals, you take the trade"}). Scanning the 1m tape.` : "Engine off: open positions are still managed."); }} /><span /> Engine</label>}
           <span className="scalper-trade-mode" role="radiogroup" aria-label="Trade selection">
             <small>Trade</small>
             {(["AUTOMATIC", "MANUAL"] as const).map((value) => (
-              <button key={value} type="button" role="radio" disabled={pdlMode && (!pdlBf?.auto || !pdlIndex)} aria-checked={(pdlMode ? pdlAutomatic : vwapMode ? vwapAutomatic : tradeMode === "AUTOMATIC") === (value === "AUTOMATIC")} className={(pdlMode ? pdlAutomatic : vwapMode ? vwapAutomatic : tradeMode === "AUTOMATIC") === (value === "AUTOMATIC") ? "on" : ""} onClick={() => {
+              <button key={value} type="button" role="radio" disabled={(pdlMode && (!pdlBf?.auto || !pdlIndex)) || (sweepMode && !sweepRev?.auto)} aria-checked={(serverMode ? serverAutomatic : vwapMode ? vwapAutomatic : tradeMode === "AUTOMATIC") === (value === "AUTOMATIC")} className={(serverMode ? serverAutomatic : vwapMode ? vwapAutomatic : tradeMode === "AUTOMATIC") === (value === "AUTOMATIC") ? "on" : ""} onClick={() => {
+                if (sweepMode) { sweepRev?.auto?.onChange(value === "AUTOMATIC"); return; }
                 if (pdlMode) { pdlBf?.auto?.onChange(value === "AUTOMATIC"); return; }
                 setTradeMode(value);
                 if (vwapMode && vwapAuto) { vwapAuto.onChange(value === "AUTOMATIC"); return; }
@@ -534,7 +551,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
             const isLive = Boolean(liveMode.armed);
             const otherStrategy = isLive && liveMode.armed!.strategy !== liveMode.strategyId;
             const canLive = liveMode.available && (vwapMode || pdlMode);
-            const why = !vwapMode && !pdlMode ? "Level scalper trades are paper only; pick PDL-BF, VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
+            const why = sweepMode ? "NIFTY Sweep Reversal trades are paper only (no live order routing yet)" : !vwapMode && !pdlMode ? "Level scalper trades are paper only; pick PDL-BF, VWAP-EMA or NIFTY Sniper to trade live" : liveMode.reason;
             return (
               <span className={`scalper-money-mode${isLive ? " live" : ""}`} role="radiogroup" aria-label="Paper or live trading">
                 <small>Money</small>
@@ -554,7 +571,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
               </span>
             );
           })() : null}
-          {engineOn && tradeMode === "MANUAL" && !vwapMode && !pdlMode ? <button type="button" className="scalper-take" disabled={!plan || !state.signalReady} onClick={() => void takeSignal()} title={plan && state.signalReady ? "Enter the engine's current signal" : "No signal yet"}>⚡ Take trade{plan && state.signalReady ? ` · ${plan.side} ${plan.kind.toLowerCase()} ${plan.riskReward}R` : ""}</button> : null}
+          {engineOn && tradeMode === "MANUAL" && !vwapMode && !serverMode ? <button type="button" className="scalper-take" disabled={!plan || !state.signalReady} onClick={() => void takeSignal()} title={plan && state.signalReady ? "Enter the engine's current signal" : "No signal yet"}>⚡ Take trade{plan && state.signalReady ? ` · ${plan.side} ${plan.kind.toLowerCase()} ${plan.riskReward}R` : ""}</button> : null}
           {engineOn && !vwapAutomatic && vwapMode ? <button type="button" className="scalper-take" disabled={!vwapReady || placing} onClick={() => void placeVwap("MANUAL")} title={vwapReady ? `Place the confirmed ${signalName} trade (server re-checks every gate)` : sniperMode ? "Waiting for a score of 60+ with every hard filter passing" : "Waiting for all 9 criteria"}>⚡ Take trade{vwapReady && vwapScalp?.selected ? ` · BUY ${vwapScalp.selected.strike} ${vwapScalp.selected.type} ${vwapScalp.plan?.rrChoice ?? ""}` : ""}</button> : null}
         </div>
 
@@ -583,7 +600,15 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
           </div>
         )}
 
-        {pdlMode ? (
+        {sweepMode ? (
+          <div className={`scalper-engine ${sweepAutomatic ? "scalper-engine-live" : ""}`}>
+            <span className={`scalper-mode scalper-mode-${sweepAutomatic ? "scalp" : "wait"}`}>{`Sweep Reversal · ${sweepAutomatic ? "AUTO (server)" : "MANUAL"}`}</span>
+            <span className="scalper-read">PDL / PDH / previous 4H sweep reversal · 1.5 ATR + 2R · SL beyond the sweep · VIX + Greeks strike · placed here by the server (paper)</span>
+            {symbol !== "NIFTY" ? <p className="scalper-auto-status">Sweep Reversal trades NIFTY options only. <button type="button" className="scalper-link" onClick={() => onSymbolChange("NIFTY")}>Switch to NIFTY</button></p> : null}
+            {sweepAutomatic && sweepRev?.auto?.status ? <p className="scalper-auto-status">⚡ {sweepRev.auto.status}</p> : null}
+            <p>{sweepAutomatic ? "Automatic: the server places NIFTY Sweep Reversal trades on this Scalper (paper), also with this page closed. The position is managed on the NIFTY level: stop beyond the sweep, breakeven at +1R, 2x ATR trail from +1.5R, target before the next obstacle, exit 15:15, with a premium stop as backstop." : "Manual: Sweep Reversal setups are scanned and shown in the Sweep Reversal desk above but not placed. Choose Trade: Automatic to have the server place them here."}</p>
+          </div>
+        ) : pdlMode ? (
           <div className={`scalper-engine ${pdlAutomatic ? "scalper-engine-live" : ""}`}>
             <span className={`scalper-mode scalper-mode-${pdlAutomatic ? "scalp" : "wait"}`}>{`PDL-BF · ${pdlAutomatic ? "AUTO (server)" : "MANUAL"}`}</span>
             <span className="scalper-read">previous-day low 1:2 · previous 4H low 1:1.5 · SL = confirmation candle low · placed here by the server</span>
