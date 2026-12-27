@@ -14,6 +14,8 @@ type Options = { intervalMs?: number; maxBackoffMs?: number; setTimer?: typeof s
 export const MIN_QUOTE_POLL_MS = 5_000;
 export const DEFAULT_QUOTE_POLL_MS = 5_000;
 
+const PUSHED = "Groww live feed (WebSocket)";
+const PUSHED_WINS_MS = 5_000;
 const SOURCE: Record<GrowwSegment, string> = { CASH: "Groww real-time market quote", FNO: "Groww real-time F&O quote" };
 
 /**
@@ -143,11 +145,20 @@ export class QuoteHub {
     }
   }
 
-  private apply(segment: GrowwSegment, prices: Map<string, number>, timestamp: string) {
+  /** Prices pushed by Groww's WebSocket: sent on at once, ahead of the next poll. */
+  ingest(prices: { cash: Map<string, number>; fno: Map<string, number> }) {
+    const now = new Date().toISOString();
+    const changed = { cash: this.apply("CASH", prices.cash, now, PUSHED), fno: this.apply("FNO", prices.fno, now, PUSHED) };
+    if (changed.cash.size + changed.fno.size) this.emit(changed);
+  }
+
+  private apply(segment: GrowwSegment, prices: Map<string, number>, timestamp: string, source = SOURCE[segment]) {
     const changed = new Map<string, QuoteTick>();
     for (const [symbol, price] of prices) {
       const previous = this.prices[segment].get(symbol);
-      const tick = { symbol, price, timestamp, source: SOURCE[segment] };
+      // A polled price can be older than one just pushed.
+      if (source !== PUSHED && previous?.source === PUSHED && Date.parse(timestamp) - Date.parse(previous.timestamp) < PUSHED_WINS_MS) continue;
+      const tick = { symbol, price, timestamp, source };
       this.prices[segment].set(symbol, tick);
       if (!previous || previous.price !== price) changed.set(symbol, tick);
     }

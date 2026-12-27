@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { createGrowwTransport } from "../../../adapters/groww/src/groww-adapter";
 import { createLtpFetcher } from "../../../adapters/groww/src/groww-ltp";
+import { growwFeed, indexInstrument, optionInstrument, type FeedInstrument } from "../../../adapters/groww/src/groww-feed";
+import { loadGrowwInstrumentCatalog } from "../../../adapters/groww/src/groww-instruments";
 import { DEFAULT_QUOTE_POLL_MS, MIN_QUOTE_POLL_MS, QuoteHub, type FeedStatus, type QuoteTick } from "./quote-hub";
 
 for (const filename of [path.resolve(process.cwd(), ".env.local"), path.resolve(process.cwd(), "../web/.env.local"), path.resolve(process.cwd(), "../../apps/web/.env.local")]) {
@@ -23,7 +25,7 @@ const hub = new QuoteHub(createLtpFetcher(createGrowwTransport()), { intervalMs:
 
 const server = createServer((_request, response) => {
   response.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
-  response.end(JSON.stringify({ service: "tradepulse-api", status: "ready", quotes: hub.currentStatus(), sockets: sockets.clients.size }));
+  response.end(JSON.stringify({ service: "tradepulse-api", status: "ready", quotes: hub.currentStatus(), liveFeed: feed.status(), sockets: sockets.clients.size }));
 });
 
 server.listen(port, () => {
@@ -69,6 +71,24 @@ hub.subscribe((changed, status) => {
     if (cash.length || fno.length) sendTicks(client, cash, fno);
   }
 });
+
+// ---- Groww's WebSocket: prices are pushed to the pages as they change; the poll above stays as the fallback ----
+const feed = growwFeed();
+const pushed = { cash: new Map<string, number>(), fno: new Map<string, number>() };
+let pushTimer: ReturnType<typeof setTimeout> | null = null;
+feed.onTick((tick) => {
+  (tick.kind === "INDEX" ? pushed.cash : pushed.fno).set(tick.symbol, tick.price);
+  // A burst of ticks goes out as one frame.
+  pushTimer ??= setTimeout(() => { pushTimer = null; hub.ingest(pushed); pushed.cash.clear(); pushed.fno.clear(); }, 200);
+});
+async function followOnFeed(id: string, subscription: { cash: string[]; fno: string[] }) {
+  try {
+    const catalog = await loadGrowwInstrumentCatalog();
+    if (!clients.has(id)) return;
+    const options = subscription.fno.map((symbol) => optionInstrument(catalog.getByTradingSymbol("NSE", symbol) ?? catalog.getByTradingSymbol("BSE", symbol)));
+    feed.want(id, [...subscription.cash.map((symbol) => indexInstrument(catalog, symbol)), ...options].filter((item): item is FeedInstrument => Boolean(item)));
+  } catch { /* the poll keeps the quotes going */ }
+}
 
 // ---- AI monitoring: one shared poll for every subscribed socket -----------------------
 let aiTimer: ReturnType<typeof setInterval> | null = null;
@@ -185,6 +205,7 @@ sockets.on("connection", (socket) => {
         client.trades = new Set(symbolList(message.tradeSymbols, 40) ?? symbolList(message.symbols, 40) ?? []);
         const subscription = { cash: [...client.market], fno: [...new Set([...client.options, ...client.trades])] };
         hub.setSubscription(id, subscription);
+        void followOnFeed(id, subscription);
         const snapshot = hub.snapshot(subscription);
         client.lastStatus = "";
         sendStatus(client, snapshot.status);
@@ -198,13 +219,14 @@ sockets.on("connection", (socket) => {
   socket.on("close", () => {
     clients.delete(id);
     hub.removeSubscription(id);
+    feed.want(id, []);
   });
 });
 
 // Drop sockets whose tab went away without a close frame so they stop costing poll budget.
 const heartbeat = setInterval(() => {
   for (const [id, client] of clients) {
-    if (!client.alive) { client.socket.terminate(); clients.delete(id); hub.removeSubscription(id); continue; }
+    if (!client.alive) { client.socket.terminate(); clients.delete(id); hub.removeSubscription(id); feed.want(id, []); continue; }
     client.alive = false;
     client.socket.ping();
   }

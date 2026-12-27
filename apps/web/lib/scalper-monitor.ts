@@ -1,4 +1,5 @@
 import { createGrowwTransport } from "../../../adapters/groww/src/groww-adapter";
+import { growwFeed } from "../../../adapters/groww/src/groww-feed";
 import type { ScalperBar, ScalperContract } from "../../../services/paper-trading/src/smart-scalper";
 import { getScalper } from "./scalper-instance";
 import { loadGrowwInstrumentCatalog } from "../../../adapters/groww/src/groww-instruments";
@@ -39,11 +40,15 @@ function defaultDeps(): MonitorDeps {
   const transport = createGrowwTransport();
   return {
     optionQuote: async (symbol, underlying) => {
+      const live = growwFeed().price(symbol); // pushed over the WebSocket, when this contract is subscribed
+      if (live) return live.price;
       const instrument = await loadGrowwInstrumentCatalog().then((catalog) => contractBySymbol(catalog, symbol)).catch(() => null);
       const exchange = instrument?.exchange ?? (underlying === "SENSEX" ? "BSE" : "NSE");
       return priceOf(await transport.request(`/v1/live-data/quote?exchange=${encodeURIComponent(exchange)}&segment=${encodeURIComponent(instrument?.segment ?? "FNO")}&trading_symbol=${encodeURIComponent(symbol)}`, { method: "GET" }).catch(() => null));
     },
     spot: async (underlying) => {
+      const live = growwFeed().price(underlying);
+      if (live) return live.price;
       // A commodity's "spot" is its nearest future (MCX options are options on futures).
       if (isCommodity(underlying)) {
         const future = await derivativesFor(underlying).then((d) => nearestFuture(d)).catch(() => null);
