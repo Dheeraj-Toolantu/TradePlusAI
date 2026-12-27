@@ -1,7 +1,7 @@
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { db } from "./firebase";
 import { getScalper } from "./scalper-instance";
-import { entryOpen, entryWindowLabel } from "./underlyings";
+import { entryOpen, entryWindowLabel, istClock } from "./underlyings";
 import type { PositionView, ScalperSettings, TrailRule } from "../../../services/paper-trading/src/smart-scalper";
 
 /**
@@ -52,7 +52,7 @@ export type AutoTraderDeps = {
 };
 
 type State = {
-  config: AutoTraderConfig; loaded: boolean; timer: ReturnType<typeof setTimeout> | null; busy: boolean; origin: string; deps: AutoTraderDeps | null;
+  config: AutoTraderConfig; loaded: boolean; loading?: Promise<void> | null; hedgeBusy?: boolean; timer: ReturnType<typeof setTimeout> | null; hedgeTimer?: ReturnType<typeof setTimeout> | null; busy: boolean; origin: string; deps: AutoTraderDeps | null;
   lastRunAt: string | null; nextRunAt: string | null; lastPlacedAt: string | null; openTrade: PositionView | null; events: AutoTraderEvent[]; lastByIndex: Record<string, AutoTraderEvent>;
   /** Parallel mode: each strategy's own open trade and latest event per index. */
   openByStrategy: Partial<Record<AutoStrategy, PositionView | null>>; lastByStrategy: Partial<Record<AutoStrategy, Record<string, AutoTraderEvent>>>;
@@ -131,11 +131,22 @@ export function parallelIgnoreRules(strategy: AutoStrategy | string): TrailRule[
   return [];
 }
 
+const LOAD_TIMEOUT_MS = 8_000;
 async function ensureLoaded() {
   if (state.loaded) return;
-  state.loaded = true;
-  try { state.config = sanitize(await deps().load()); } catch { state.config = { ...EMPTY }; }
+  // One read at a time. A failed read is retried on the next pass: it must not leave the trader off all day.
+  await (state.loading ??= (async () => {
+    try {
+      // A read that hangs (Firestore unreachable) would otherwise hold up every pass after it.
+      const saved = await Promise.race([deps().load(), new Promise<never>((_, reject) => { setTimeout(() => reject(new Error("timed out")), LOAD_TIMEOUT_MS).unref?.(); })]);
+      if (!state.loaded) state.config = sanitize(saved);
+      state.loaded = true;
+    } catch (error) { console.warn("Auto-trader settings could not be read; retrying:", error instanceof Error ? error.message : error); }
+    finally { state.loading = null; }
+  })());
 }
+/** The user's choice stands from here on, also when the earlier read had failed. */
+async function persistConfig() { state.loaded = true; await deps().save(state.config).catch(() => undefined); }
 
 /** One pass: skip outside hours or while a trade is open; else try each watched index until one places. Public for tests. */
 export async function vwapAutoTraderTick() {
@@ -207,6 +218,31 @@ async function runStrategy(strategy: AutoStrategy, indices: string[], parallel: 
   return { placed: placedIndex };
 }
 
+/**
+ * The 15-Min Hedge has five minutes to enter, and a minute's pass can be late or miss a feed that is still
+ * waking up. From 09:15 to 09:20 IST it is therefore also tried every 15 seconds, independently of the other
+ * strategy's scan. The runner keeps it to one hedge per index per day and checks its own entry window.
+ */
+export async function hedgeWindowTick() {
+  await ensureLoaded();
+  const { config } = state;
+  const parallel = parallelOn(config);
+  const indices = config.enabled && config.strategy === "HEDGE_15M" ? config.indices : parallel && config.parallelStrategy === "HEDGE_15M" ? config.parallelIndices! : [];
+  const minutes = istClock(deps().now()).minutes;
+  if (state.hedgeBusy || !indices.length || minutes < HEDGE_WINDOW.start || minutes >= HEDGE_WINDOW.end) return;
+  state.hedgeBusy = true;
+  try { await runStrategy("HEDGE_15M", indices, parallel); } finally { state.hedgeBusy = false; }
+}
+const HEDGE_WINDOW = { start: 9 * 60 + 15, end: 9 * 60 + 20 };
+const HEDGE_RETRY_MS = 15_000;
+function scheduleHedge() {
+  if (state.hedgeTimer) clearTimeout(state.hedgeTimer);
+  // :02, :17, :32 and :47 of every minute, clear of the minute pass at :06.
+  const phase = (deps().now() - 2_000) % HEDGE_RETRY_MS;
+  state.hedgeTimer = setTimeout(() => { void hedgeWindowTick().catch(() => undefined).finally(scheduleHedge); }, HEDGE_RETRY_MS - phase);
+  state.hedgeTimer.unref?.();
+}
+
 function schedule() {
   if (state.timer) clearTimeout(state.timer);
   const now = deps().now();
@@ -225,6 +261,7 @@ export function ensureVwapAutoTrader(origin?: string, injected?: AutoTraderDeps)
   if (state.timer || (process.env.VITEST && !injected)) return;
   void ensureLoaded();
   schedule();
+  scheduleHedge();
 }
 
 /** Switch auto-execution on or off for one index (the others keep their state), and save it. */
@@ -239,7 +276,7 @@ export async function setVwapAutoTrader(input: { index: string; enabled: boolean
     const parallelIndices = ALL_INDICES_SWITCH.has(parallel) ? (input.enabled ? [...STRATEGY_INDICES[parallel]] : []) : input.enabled ? [...new Set([...current, index])] : current.filter((item) => item !== index);
     state.config = sanitize({ ...state.config, parallelIndices, settings: input.settings ?? state.config.settings, updatedAt: new Date(deps().now()).toISOString() });
     record({ index, strategy: parallel, status: input.enabled ? "WAITING" : "BLOCKED", text: input.enabled ? `Parallel auto-execution on: ${AUTO_STRATEGY_NAMES[parallel]} runs alongside ${AUTO_STRATEGY_NAMES[state.config.strategy]}` : `Parallel ${AUTO_STRATEGY_NAMES[parallel]} auto-execution off for ${index}` });
-    await deps().save(state.config).catch(() => undefined);
+    await persistConfig();
     return vwapAutoTraderStatus();
   }
   // One strategy drives the auto-trader at a time; switching it applies to every watched index.
@@ -254,7 +291,7 @@ export async function setVwapAutoTrader(input: { index: string; enabled: boolean
   state.config = sanitize({ ...state.config, strategy, indices, enabled: indices.length > 0, riskReward: (input.riskReward ?? state.config.riskReward) as AutoTraderConfig["riskReward"], settings: input.settings ?? state.config.settings, updatedAt: new Date(deps().now()).toISOString() });
   const name = AUTO_STRATEGY_NAMES[strategy];
   record({ index, status: input.enabled ? "WAITING" : "BLOCKED", text: input.enabled ? `Auto-execution on: a confirmed ${name} setup on ${index} is placed on the Smart Scalper${switched ? ` (strategy switched to ${name})` : ""}` : `Auto-execution off for ${index}` });
-  await deps().save(state.config).catch(() => undefined);
+  await persistConfig();
   return vwapAutoTraderStatus();
 }
 
@@ -268,7 +305,7 @@ export async function setParallelStrategy(input: { strategy: AutoStrategy | stri
     const was = state.config.parallelStrategy;
     state.config = sanitize({ ...state.config, parallelStrategy: null, parallelIndices: [], updatedAt: new Date(deps().now()).toISOString() });
     if (was) record({ index: "ALL", strategy: was, status: "BLOCKED", text: `Parallel strategy off (${AUTO_STRATEGY_NAMES[was]})` });
-    await deps().save(state.config).catch(() => undefined);
+    await persistConfig();
     return vwapAutoTraderStatus();
   }
   const strategy = String(input.strategy).toUpperCase() as AutoStrategy;
@@ -281,7 +318,7 @@ export async function setParallelStrategy(input: { strategy: AutoStrategy | stri
   const parallelIndices = input.enabled === undefined ? keep : !input.enabled ? [] : ALL_INDICES_SWITCH.has(strategy) ? [...allowed] : [...new Set([...keep, index])];
   state.config = sanitize({ ...state.config, parallelStrategy: strategy, parallelIndices, updatedAt: new Date(deps().now()).toISOString() });
   record({ index: index || "ALL", strategy, status: parallelIndices.length ? "WAITING" : "BLOCKED", text: parallelIndices.length ? `Parallel: ${AUTO_STRATEGY_NAMES[strategy]} runs alongside ${AUTO_STRATEGY_NAMES[state.config.strategy]} on ${parallelIndices.join(", ")}; each keeps its own one-trade-at-a-time rule` : `Parallel strategy set to ${AUTO_STRATEGY_NAMES[strategy]} (off until switched on)` });
-  await deps().save(state.config).catch(() => undefined);
+  await persistConfig();
   return vwapAutoTraderStatus();
 }
 
@@ -300,5 +337,6 @@ export function vwapAutoTraderStatus() {
 /** Tests only. */
 export function resetVwapAutoTrader() {
   if (state.timer) clearTimeout(state.timer);
-  Object.assign(state, { config: { ...EMPTY }, loaded: false, timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {} });
+  if (state.hedgeTimer) clearTimeout(state.hedgeTimer);
+  Object.assign(state, { config: { ...EMPTY }, loaded: false, loading: null, hedgeTimer: null, hedgeBusy: false, timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {} });
 }

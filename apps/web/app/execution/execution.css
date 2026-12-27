@@ -466,3 +466,8 @@
 .hedge15 .pdlbf-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-bottom: 12px; }
 .hedge15 .pdlbf-fields label { display: grid; gap: 4px; color: #b9c8cc; font-size: 12px; }
 .hedge15 .pdlbf-fields input:not([type="checkbox"]) { width: 100%; padding: 6px 8px; color: var(--text); border: 1px solid #25505f; border-radius: 5px; background: #0f1719; }
+.hedge15-run { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.hedge15-run select { padding: 6px 8px; color: var(--text); border: 1px solid #25505f; border-radius: 5px; background: #0f1719; }
+.hedge15-backtest { overflow-x: auto; }
+.hedge15-trades { max-height: 360px; overflow-y: auto; }
+.hedge15-backtest summary { margin: 8px 0; cursor: pointer; }

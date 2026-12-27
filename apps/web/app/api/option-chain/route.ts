@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createGrowwTransport } from "../../../../../adapters/groww/src/groww-adapter";
 import { derivativesFor, nearestOptionExpiry } from "../../../lib/underlying-catalog";
+import { estimateHalfSpread } from "../../../../../services/strategy/src/option-spread";
 import { safeMarketDataError } from "../../../lib/market-data-errors";
 
 function payloadOf(value: unknown) { return ((value as { payload?: Record<string, unknown> })?.payload ?? {}) as Record<string, unknown>; }
@@ -35,7 +36,7 @@ function buildRow(symbol: string, optionType: "CE" | "PE", side: ChainSide | und
   const openInterest = num(side?.open_interest);
   const volume = num(side?.volume);
   // Groww chain rows carry LTP but not live bid/ask; approximate the spread from IV.
-  const halfSpread = Math.max(premium * (iv > 0 ? Math.min(iv, 60) / 100 * 0.06 : 0.02), tickSize || 0.05);
+  const halfSpread = estimateHalfSpread(premium, iv, tickSize);
   const bid = Math.max(premium - halfSpread, tickSize || 0.05);
   const ask = premium + halfSpread;
   const risk = Math.max(premium * 0.08, Math.abs(theta) * 2, 0.05);
