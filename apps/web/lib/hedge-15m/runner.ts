@@ -6,13 +6,14 @@ import { getScalper } from "../scalper-instance";
 import { ensureScalperMonitor } from "../scalper-monitor";
 import { istClock } from "../underlyings";
 import { parallelIgnoreRules } from "../vwap-auto-trader";
+import { liveHedgeChain } from "./live-chain";
 import { firestoreHedge15Store, type Hedge15Store } from "./store";
 
 /**
  * 15-Min Opening Hedge (HEDGE_15M), PAPER ONLY, on the Smart Scalper.
  *
- * The auto-trader calls runHedge15 for NIFTY, BANKNIFTY and SENSEX a few seconds after every minute. Inside the
- * entry window (09:15 up to 09:20 IST) it picks the best call-put pair (hedge-selector) and buys both, 3 lots
+ * live.ts calls runHedge15 for NIFTY, BANKNIFTY and SENSEX as soon as the first strikes trade on Groww's WebSocket;
+ * the auto-trader's timed passes are the fallback with REST prices. Inside the entry window (09:15 up to 09:20 IST) it picks the best call-put pair (hedge-selector) and buys both, 3 lots
  * each, once per index per day. Each leg has its own stop (−5 points) and target (+10 points) from its fill;
  * the Scalper monitor closes them, and closes whatever is left 15 minutes after entry.
  * If the second leg is refused the first is sold at once: it never leaves half a hedge open.
@@ -39,6 +40,8 @@ const state = (holder.__tradepulseHedge15 ??= fresh());
 
 const RULE = "HEDGE_15M" as const;
 const MAX_CHAIN_AGE_MS = 30_000;
+/** With the WebSocket connected, the slower REST chain is not used for the first seconds of the window. */
+const LIVE_FIRST_SECONDS = 10;
 const MAX_DAILY_LOSS = 10_000;
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const norm = (value: string) => value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
@@ -119,7 +122,10 @@ async function run(underlying: string, place: boolean): Promise<HedgeRunResult> 
     if (other) return block(`Another strategy's trade is open (BUY ${other.label}): run the strategies in parallel to allow both`, { blockedByOpenTrade: true });
   }
 
-  const [chain, traded] = await Promise.all([deps().chain(underlying).catch(() => null), place ? deps().tradedToday(underlying).catch(() => false) : Promise.resolve(true)]);
+  const live = place ? liveHedgeChain(underlying, now) : null;
+  const sinceStart = istClock(now).minutes * 60 + new Date(now).getUTCSeconds() - config.entryStartMinutes * 60;
+  if (live && !live.ready && sinceStart < LIVE_FIRST_SECONDS) return wait("live feed connected: waiting for the first trades");
+  const [chain, traded] = live?.ready ? [live.chain, true] : await Promise.all([deps().chain(underlying).catch(() => null), place ? deps().tradedToday(underlying).catch(() => false) : Promise.resolve(true)]);
   if (!chain || deps().now() - chain.updatedAt > MAX_CHAIN_AGE_MS) return place ? wait("option chain unavailable or stale; retrying next minute") : block("Option chain unavailable or stale");
   if (!traded) return wait("no index candle from today's session yet (just opened, or an exchange holiday)");
   const selection = selectHedge({ spot: chain.spot, rows: chain.contracts, now, config, slippagePct: deps().slippagePct });
@@ -169,6 +175,13 @@ async function run(underlying: string, place: boolean): Promise<HedgeRunResult> 
   note("PLACED", summary, selection);
   return { placed: true, waiting: false, summary, position: legs[0].position, selection };
 }
+
+/** For live.ts: the settings, and the indices whose hedge for today is already done. */
+export async function hedge15Settings(now: number) {
+  await ensureLoaded();
+  return { config: state.config, done: HEDGE_15M_INDICES.filter((index) => state.journal.has(`HEDGE15-${istDate(now)}-${index}`)) as string[] };
+}
+export const readHedgeChain = (underlying: string) => { state.origin ||= process.env.SCALPER_MONITOR_ORIGIN ?? `http://127.0.0.1:${process.env.PORT ?? 3000}`; return deps().chain(underlying).catch(() => null); };
 
 /** Exit fills complete the journal; the hedge is closed when both legs are. */
 async function onExit(view: PositionView) {

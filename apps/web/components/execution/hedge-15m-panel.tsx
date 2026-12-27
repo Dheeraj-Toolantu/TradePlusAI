@@ -18,13 +18,14 @@ type AutoTrader = { enabled: boolean; strategy: string; parallelStrategy?: strin
 type Dashboard = {
   config: Config; entryWindow: string; reads: Record<string, { at: string; status: string; text: string; selection: Selection | null }>;
   positions: Position[]; journal: Record15[]; stats: { hedges: number; winRate: number | null; net: number }; autoTrader: AutoTrader;
+  live?: { state: string; detail: string | null; alive: boolean; topics: number; lastTickAt: string | null; problem: string | null; spot: Record<string, number | null> };
 };
 
 const INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
 const TABS = ["Strikes", "Open legs", "History", "Backtest", "Settings"] as const;
 const FIELDS = [["lots", "Lots per leg", 1], ["stopPoints", "Stop loss (points)", 0.5], ["targetPoints", "Target (points)", 0.5], ["holdMinutes", "Time exit (minutes)", 1]] as const;
 const n = (value: number | null | undefined) => (value === null || value === undefined || !Number.isFinite(value) ? "--" : value.toLocaleString("en-IN", { maximumFractionDigits: 2 }));
-const ist = (value: string | undefined) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? new Date(ms + 330 * 60_000).toISOString().slice(11, 16) : "--"; };
+const ist = (value: string | undefined, end = 16) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? new Date(ms + 330 * 60_000).toISOString().slice(11, end) : "--"; };
 const clock = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 const minutesOf = (value: string) => { const [hours, minutes] = value.split(":").map(Number); return hours * 60 + minutes; };
 const tone = (value: number | null | undefined) => ((value ?? 0) > 0 ? "gain" : (value ?? 0) < 0 ? "loss" : "");
@@ -46,11 +47,13 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
       return true;
     } catch { setError("Request failed"); return false; }
   }, []);
+  // Legs move with every trade: refresh every 2 seconds while the live feed is in use.
+  const everyMs = data?.positions.length || data?.live?.state === "connected" ? 2_000 : 10_000;
+  useEffect(() => { void request(); }, [request]);
   useEffect(() => {
-    void request();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void request(); }, 10_000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void request(); }, everyMs);
     return () => window.clearInterval(timer);
-  }, [request]);
+  }, [request, everyMs]);
   const run = async (body: unknown) => { setBusy(true); try { return await request(body); } finally { setBusy(false); } };
 
   const auto = autoTrader ?? data?.autoTrader;
@@ -68,6 +71,11 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
     } catch { onMessage?.("Auto-execute update failed"); } finally { setBusy(false); }
   };
 
+  const live = data?.live;
+  const liveText = !live ? "" : live.alive ? `Live feed (WebSocket) connected: ${INDICES.filter((index) => live.spot[index]).map((index) => `${index} ${n(live.spot[index])}`).join(" · ")} · ${live.topics} prices streaming`
+    : live.state === "connected" ? "Live feed (WebSocket) connected: waiting for prices" : live.state === "connecting" ? "Live feed (WebSocket): connecting"
+      : live.state === "error" || live.problem ? `Live feed (WebSocket) not available: ${live.detail ?? live.problem}. Prices are requested every few seconds instead.`
+        : autoOn && data ? `Live feed (WebSocket) opens at ${clock(data.config.entryStartMinutes - 5)} IST on trading days` : "Live feed (WebSocket) is off while the strategy is off";
   const config = data ? { ...data.config, ...draft } : null;
   const valid = config && config.indices.length > 0 && config.entryEndMinutes > config.entryStartMinutes && FIELDS.every(([key]) => Number(config[key]) > 0);
   const saveSettings = async () => { if (await run({ action: "config", config: draft })) { setDraft({}); onMessage?.("15-Min Hedge settings saved"); } };
@@ -78,8 +86,9 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
       {error ? <p className="loss" role="alert">{error}</p> : null}
       <div className={`exec-auto${autoOn ? " on" : ""}`} role="group" aria-label="15-Min Hedge auto-execute">
         <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} disabled={busy || !data} onChange={(event) => void toggleAuto(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>{data?.config.indices.join(", ") ?? "NIFTY, BANKNIFTY, SENSEX"} · paper{asParallel ? " · in parallel" : ""}</small></label>
-        <span className="exec-auto-status">{autoOn ? `On: the server places the hedge in the ${data?.entryWindow} window, also with this page closed.` : "Off: nothing is placed. Turn this on before 09:15."}</span>
+        <span className="exec-auto-status">{autoOn ? `On: the server buys on the first trades after ${data ? clock(data.config.entryStartMinutes) : "09:15"} IST (window ${data?.entryWindow}), also with this page closed.` : "Off: nothing is placed. Turn this on before 09:15."}</span>
         {auto?.enabled && auto.strategy !== "HEDGE_15M" && !asParallel ? <small className="mi-note">Turning this on replaces the current auto-trader strategy ({auto.strategy}). Use “Run in parallel” above to keep both.</small> : null}
+        <small role="status" aria-label="Live feed" className={live?.alive ? "gain" : live && (live.state === "error" || live.problem) ? "warning" : ""}>{liveText}</small>
         <button type="button" onClick={() => void run({ action: "preview" })} disabled={busy}>{busy ? "…" : "Preview strikes now"}</button>
       </div>
       <div className="pdlbf-tabs" role="tablist">{TABS.map((item) => <button key={item} type="button" role="tab" aria-selected={tab === item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{item}{item === "Open legs" && data?.positions.length ? ` (${data.positions.length})` : ""}</button>)}</div>
@@ -103,7 +112,7 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
       {tab === "History" ? <>
         <p className="mi-note">{data?.stats.hedges ?? 0} closed hedges · win rate {data?.stats.winRate === null || !data ? "--" : `${n(data.stats.winRate)}%`} · net <b className={tone(data?.stats.net)}>₹{n(data?.stats.net)}</b> after charges</p>
         <table className="pdlbf-table"><thead><tr><th>Date</th><th>Index</th><th>Legs</th><th>Net</th></tr></thead>
-          <tbody>{data?.journal.length ? data.journal.map((row) => <tr key={row.id}><td>{row.tradingDate} {ist(row.entryTime)}</td><td>{row.underlying}</td><td>{row.legs.length ? row.legs.map((leg) => <div key={leg.positionId}>{leg.symbol} × {leg.quantity} · ₹{n(leg.entry)} → {leg.exitPrice === undefined ? "open" : `₹${n(leg.exitPrice)}`} <small>{leg.exitReason?.replaceAll("_", " ").toLowerCase()}</small></div>) : <small>cancelled: one leg was refused</small>}</td><td className={tone(row.netPnl)}>{row.netPnl === null ? row.status.toLowerCase() : `₹${n(row.netPnl)}`}</td></tr>) : <tr><td colSpan={4}>No hedges yet.</td></tr>}</tbody></table>
+          <tbody>{data?.journal.length ? data.journal.map((row) => <tr key={row.id}><td>{row.tradingDate} {ist(row.entryTime, 19)}</td><td>{row.underlying}</td><td>{row.legs.length ? row.legs.map((leg) => <div key={leg.positionId}>{leg.symbol} × {leg.quantity} · ₹{n(leg.entry)} → {leg.exitPrice === undefined ? "open" : `₹${n(leg.exitPrice)}`} <small>{leg.exitReason?.replaceAll("_", " ").toLowerCase()}</small></div>) : <small>cancelled: one leg was refused</small>}</td><td className={tone(row.netPnl)}>{row.netPnl === null ? row.status.toLowerCase() : `₹${n(row.netPnl)}`}</td></tr>) : <tr><td colSpan={4}>No hedges yet.</td></tr>}</tbody></table>
       </> : null}
 
       {tab === "Backtest" ? <Hedge15Backtest slippageNote="Every buy and sell includes the paper slippage (0.3% unless changed on the server), brokerage, taxes and exchange charges." /> : null}

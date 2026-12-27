@@ -52,7 +52,7 @@ export type AutoTraderDeps = {
 };
 
 type State = {
-  config: AutoTraderConfig; loaded: boolean; loading?: Promise<void> | null; hedgeBusy?: boolean; timer: ReturnType<typeof setTimeout> | null; hedgeTimer?: ReturnType<typeof setTimeout> | null; busy: boolean; origin: string; deps: AutoTraderDeps | null;
+  config: AutoTraderConfig; loaded: boolean; loading?: Promise<void> | null; hedgeBusy?: string[]; timer: ReturnType<typeof setTimeout> | null; hedgeTimer?: ReturnType<typeof setTimeout> | null; busy: boolean; origin: string; deps: AutoTraderDeps | null;
   lastRunAt: string | null; nextRunAt: string | null; lastPlacedAt: string | null; openTrade: PositionView | null; events: AutoTraderEvent[]; lastByIndex: Record<string, AutoTraderEvent>;
   /** Parallel mode: each strategy's own open trade and latest event per index. */
   openByStrategy: Partial<Record<AutoStrategy, PositionView | null>>; lastByStrategy: Partial<Record<AutoStrategy, Record<string, AutoTraderEvent>>>;
@@ -222,16 +222,30 @@ async function runStrategy(strategy: AutoStrategy, indices: string[], parallel: 
  * The 15-Min Hedge has five minutes to enter, and a minute's pass can be late or miss a feed that is still
  * waking up. From 09:15 to 09:20 IST it is therefore also tried every 15 seconds, independently of the other
  * strategy's scan. The runner keeps it to one hedge per index per day and checks its own entry window.
+ * `ready`: the indices whose opening prices have just arrived on the WebSocket (hedge-15m/live.ts); they are tried
+ * at once. Each index runs on its own, so a slow one never holds up another.
  */
-export async function hedgeWindowTick() {
+export async function hedgeWindowTick(ready?: string[]) {
+  const active = await hedgeIndices();
+  const minutes = istClock(deps().now()).minutes;
+  if (!ready && (minutes < HEDGE_WINDOW.start || minutes >= HEDGE_WINDOW.end)) return;
+  await Promise.all(active.filter((index) => !ready || ready.includes(index)).map(async (index) => {
+    const busy = (state.hedgeBusy ??= []);
+    if (busy.includes(index)) return;
+    busy.push(index);
+    try { await runStrategy("HEDGE_15M", [index], parallelOn(state.config)); } finally { state.hedgeBusy = (state.hedgeBusy ?? []).filter((item) => item !== index); }
+  }));
+}
+/** The indices the 15-Min Hedge is switched on for (none = off). */
+export async function hedgeIndices(): Promise<string[]> {
   await ensureLoaded();
   const { config } = state;
-  const parallel = parallelOn(config);
-  const indices = config.enabled && config.strategy === "HEDGE_15M" ? config.indices : parallel && config.parallelStrategy === "HEDGE_15M" ? config.parallelIndices! : [];
-  const minutes = istClock(deps().now()).minutes;
-  if (state.hedgeBusy || !indices.length || minutes < HEDGE_WINDOW.start || minutes >= HEDGE_WINDOW.end) return;
-  state.hedgeBusy = true;
-  try { await runStrategy("HEDGE_15M", indices, parallel); } finally { state.hedgeBusy = false; }
+  return config.enabled && config.strategy === "HEDGE_15M" ? config.indices : parallelOn(config) && config.parallelStrategy === "HEDGE_15M" ? config.parallelIndices! : [];
+}
+/** Before the window: one order request that the runner turns down, so the route is loaded when it counts. */
+export async function warmHedgeRoute() {
+  const { config } = state;
+  await deps().place({ underlying: "NIFTY", riskReward: config.riskReward, settings: config.settings, strategy: "HEDGE_15M" }).catch(() => undefined);
 }
 const HEDGE_WINDOW = { start: 9 * 60 + 15, end: 9 * 60 + 20 };
 const HEDGE_RETRY_MS = 15_000;
@@ -338,5 +352,5 @@ export function vwapAutoTraderStatus() {
 export function resetVwapAutoTrader() {
   if (state.timer) clearTimeout(state.timer);
   if (state.hedgeTimer) clearTimeout(state.hedgeTimer);
-  Object.assign(state, { config: { ...EMPTY }, loaded: false, loading: null, hedgeTimer: null, hedgeBusy: false, timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {} });
+  Object.assign(state, { config: { ...EMPTY }, loaded: false, loading: null, hedgeTimer: null, hedgeBusy: [], timer: null, busy: false, deps: null, lastRunAt: null, nextRunAt: null, lastPlacedAt: null, openTrade: null, events: [], lastByIndex: {}, openByStrategy: {}, lastByStrategy: {} });
 }

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { configureHedge15Runner, hedge15Dashboard, runHedge15, setHedge15Config } from "../../../lib/hedge-15m/runner";
 import { ensureVwapAutoTrader, vwapAutoTraderStatus } from "../../../lib/vwap-auto-trader";
+import { ensureHedgeLive, hedgeLiveStatus } from "../../../lib/hedge-15m/live";
 import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
 import { HEDGE_15M_INDICES } from "../../../../../services/strategy/src/hedge-15m/hedge-selector";
 
@@ -11,13 +12,14 @@ import { HEDGE_15M_INDICES } from "../../../../../services/strategy/src/hedge-15
  *   POST {action:"config", config}   change the settings (refused while a hedge is open)
  * Auto-execution: POST /api/algo-trading {action:"AUTO_TRADER" | "AUTO_TRADER_PARALLEL", strategy:"HEDGE_15M"}.
  */
-const dashboard = async () => ({ ...(await hedge15Dashboard()), autoTrader: vwapAutoTraderStatus() });
+const dashboard = async () => ({ ...(await hedge15Dashboard()), autoTrader: vwapAutoTraderStatus(), live: hedgeLiveStatus() });
 
 export async function GET(request: Request) {
   const { origin } = new URL(request.url);
   configureHedge15Runner({ origin });
   ensureVwapAutoTrader(origin);
   ensureScalperMonitor(origin);
+  ensureHedgeLive();
   return NextResponse.json(await dashboard());
 }
 
