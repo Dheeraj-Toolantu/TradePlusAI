@@ -27,6 +27,7 @@ const LiveOrderDialog = dynamic(() => import("../../components/live/live-order-d
 const ScalperDesk = dynamic(() => import("../../components/scalper/scalper-desk").then((module) => module.ScalperDesk), { ssr: false, loading: () => <div className="algo-empty">Loading scalper…</div> });
 const PdlBfPanel = dynamic(() => import("../../components/execution/pdl-bf-panel").then((module) => module.PdlBfPanel), { ssr: false });
 const SweepReversalPanel = dynamic(() => import("../../components/execution/sweep-reversal-panel").then((module) => module.SweepReversalPanel), { ssr: false });
+const Hedge15Panel = dynamic(() => import("../../components/execution/hedge-15m-panel").then((module) => module.Hedge15Panel), { ssr: false });
 const ParallelStrategyControl = dynamic(() => import("../../components/execution/sweep-reversal-panel").then((module) => module.ParallelStrategyControl), { ssr: false });
 const SniperPanel = dynamic(() => import("../../components/execution/sniper-panel").then((module) => module.SniperPanel), { ssr: false });
 const PremiumChart = dynamic(() => import("../../components/scalper/premium-chart").then((module) => module.PremiumChart), { ssr: false });
@@ -136,6 +137,8 @@ export default function ExecutionPage() {
   const [pdlBfView, setPdlBfView] = useState(false);
   // NIFTY Sweep Reversal (PDL / PDH / previous 4H sweep reversal, VIX + Greeks strike) has its own desk in the card too.
   const [sweepView, setSweepView] = useState(false);
+  // 15-Min Opening Hedge (call + put on NIFTY / BANKNIFTY / SENSEX, 09:15-09:20) has its own desk in the card too. Paper only.
+  const [hedgeView, setHedgeView] = useState(false);
   const [scalperRefresh, setScalperRefresh] = useState(0);
   // Server-side auto-execution of the VWAP-EMA scalper (runs with or without this page open).
   const [autoTrader, setAutoTrader] = useState<AutoTrader | null>(null);
@@ -144,12 +147,13 @@ export default function ExecutionPage() {
   const attemptedSetups = useRef(new Set<string>());
   useEffect(() => {
     const prefs = readLocal(STRATEGY_PREFS_KEY, { riskReward: "1:2" as RiskReward, strategy: "VWAP_EMA_SCALP" as SignalStrategy, view: "PDL_BF" as string });
-    setPdlBfView(prefs.view !== "V5" && prefs.view !== "SWEEP_REV");
+    setPdlBfView(prefs.view !== "V5" && prefs.view !== "SWEEP_REV" && prefs.view !== "HEDGE_15M");
+    setHedgeView(prefs.view === "HEDGE_15M");
     setSweepView(prefs.view === "SWEEP_REV");
     setRiskReward(prefs.riskReward === "1:1" ? "1:1" : "1:2");
     if (prefs.strategy === "NIFTY_SNIPER") { setStrategyId("NIFTY_SNIPER"); setSymbol("NIFTY"); }
   }, []);
-  useEffect(() => { try { window.localStorage.setItem(STRATEGY_PREFS_KEY, JSON.stringify({ riskReward, strategy: strategyId, view: sweepView ? "SWEEP_REV" : pdlBfView ? "PDL_BF" : "V5" })); } catch { /* per-viewer convenience */ } }, [pdlBfView, riskReward, strategyId, sweepView]);
+  useEffect(() => { try { window.localStorage.setItem(STRATEGY_PREFS_KEY, JSON.stringify({ riskReward, strategy: strategyId, view: hedgeView ? "HEDGE_15M" : sweepView ? "SWEEP_REV" : pdlBfView ? "PDL_BF" : "V5" })); } catch { /* per-viewer convenience */ } }, [hedgeView, pdlBfView, riskReward, strategyId, sweepView]);
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [paperOrders, setPaperOrders] = useState<Order[]>([]);
   // Smart Scalper positions on every index (auto-executed or placed from the desk), read from the
@@ -694,6 +698,7 @@ export default function ExecutionPage() {
   const armStrategyName = sweepView ? "NIFTY Sweep Reversal" : pdlBfView ? "PDL-BF (trade 1 only)" : strategy.name;
   /** Switch NEW trades between PAPER and LIVE (real money). LIVE arms today at exact lots with the PIN; PAPER disarms. */
   const setLiveMode = useCallback(async (target: "LIVE" | "PAPER", lots = 1, pin = ""): Promise<string | null> => {
+    if (target === "LIVE" && hedgeView) return "The 15-Min Hedge is paper only.";
     if (target === "LIVE" && !window.confirm(`REAL MONEY: switch ${armStrategyName} to LIVE at exactly ${lots} lot(s)?\n\nEvery confirmed setup today will be bought on Groww (intraday MIS) at ${lots} lot(s) with a stop-loss at Groww, without asking again. A trade the server limits cannot carry at that size is refused, never resized.`)) return "Cancelled";
     if (target === "PAPER" && !window.confirm("Switch new trades back to PAPER? Open live positions stay open and keep being managed (exit them from the LIVE cards).")) return "Cancelled";
     setArming(true);
@@ -707,7 +712,7 @@ export default function ExecutionPage() {
       return null;
     } catch { setMessage(`Switch to ${target} failed`); return "request failed"; }
     finally { setArming(false); void refreshLive(); }
-  }, [armStrategyId, armStrategyName, log, refreshLive]);
+  }, [armStrategyId, armStrategyName, hedgeView, log, refreshLive]);
   const armLive = useCallback(async (arm: boolean) => {
     const error = await setLiveMode(arm ? "LIVE" : "PAPER", armLots, armPin);
     if (!error) setArmPin("");
@@ -715,11 +720,32 @@ export default function ExecutionPage() {
   // PDL-BF on the Scalper: its Automatic switch is the server's PDL-BF auto-execute for this index.
   const pdlAutoOn = Boolean(autoTrader?.enabled && autoTrader.strategy === "PDL_BF" && autoTrader.indices.includes(symbol));
   const selectPdlBf = useCallback(() => {
+    setHedgeView(false);
     setSweepView(false);
     setPdlBfView(true);
     setMessage("PDL-BF selected (here and on the Scalper): on each previous-day / 4H low breakdown failure the server places trade 2 (3 lots, 1-minute confirmation, scaled out) and trade 1 (1 lot, 5-minute confirmation) on the best strike, through the Scalper, while auto-execute is on.");
   }, []);
+  const selectHedge = useCallback(() => {
+    setPdlBfView(false);
+    setSweepView(false);
+    setHedgeView(true);
+    setMessage("15-Min Opening Hedge selected (paper): between 09:15 and 09:20 the server buys a call and a put on NIFTY, BANKNIFTY and SENSEX, each leg with its own stop, target and time exit. Turn Auto-execute on, or run it in parallel with another strategy.");
+  }, []);
+  const hedgeParallel = autoTrader?.parallelStrategy === "HEDGE_15M";
+  const hedgeAutoOn = hedgeParallel ? Boolean(autoTrader?.parallelEnabled) : Boolean(autoTrader?.enabled && autoTrader.strategy === "HEDGE_15M");
+  const toggleHedgeAuto = useCallback(async (enabled: boolean) => {
+    try {
+      const response = await fetch("/api/algo-trading", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: hedgeParallel ? "AUTO_TRADER_PARALLEL" : "AUTO_TRADER", underlying: "NIFTY", enabled, strategy: "HEDGE_15M" }) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { setMessage(data.error ?? "Auto-execute update failed"); return; }
+      setAutoTrader(data.autoTrader as AutoTrader);
+      const text = enabled ? "15-Min Hedge auto-execute ON (paper)." : "15-Min Hedge auto-execute OFF. Open legs keep their stop, target and time exit.";
+      setMessage(text);
+      log(`[Auto-execute] ${text}`, "info");
+    } catch { setMessage("Auto-execute update failed"); }
+  }, [hedgeParallel, log]);
   const selectSweep = useCallback(() => {
+    setHedgeView(false);
     setPdlBfView(false);
     setSweepView(true);
     setMessage("NIFTY Sweep Reversal selected (paper unless armed live): CALL on a failed breakdown of PDL / previous 4H low, PUT on a failed breakout of PDH / previous 4H high; the strike comes from India VIX + Greeks. Turn Auto-execute on to let the server place confirmed setups on the Scalper, or run it in parallel with another strategy.");
@@ -815,6 +841,7 @@ export default function ExecutionPage() {
   const switchIndex = useCallback((next: string) => { setSymbol(next); setContract(null); setResults([]); setQuery(""); }, []);
   // Choosing a strategy here (or on the Scalper) switches what is analysed and what Automatic trades.
   const selectStrategy = useCallback((next: SignalStrategy) => {
+    setHedgeView(false);
     setPdlBfView(false);
     setSweepView(false);
     setStrategyId(next);
@@ -931,19 +958,22 @@ export default function ExecutionPage() {
         <div className="exec-grid">
           <article className="mi-card exec-strategy">
             <div className="algo-panel-head">
-              {sweepView
+              {hedgeView
+                ? <div><span className="algo-kicker">NIFTY · BANKNIFTY · SENSEX · PAPER · CALL + PUT BUY · OPENING WINDOW</span><h2>15-Min Opening Hedge</h2></div>
+                : sweepView
                 ? <div><span className="algo-kicker">NIFTY · PAPER · 5M · PDL / PDH / 4H SWEEP · 1.5 ATR + 2R · VIX + GREEKS STRIKE</span><h2>NIFTY Sweep Reversal · Bidirectional PDL / PDH / 4H</h2></div>
                 : pdlBfView
                 ? <div><span className="algo-kicker">DEFAULT STRATEGY · PAPER · 1M + 5M · PDL 1:2 · 4H LOW 1:1.5</span><h2>PDL-BF · Previous Day / 4H Low Breakdown Failure</h2></div>
                 : <div><span className="algo-kicker">V5 RULE ENGINE · {strategy.name.toUpperCase()} · {symbol}</span><h2>{strategy.name}: <span className={analysis?.pipeline?.decision === "CONFIRMED" ? "gain" : "warning"}>{analysis?.pipeline?.decision ?? analysis?.decision ?? "WAITING"}</span></h2></div>}
               <div className="exec-strategy-controls">
-                <select aria-label="Strategy" value={sweepView ? "SWEEP_REV" : pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") selectPdlBf(); else if (next === "SWEEP_REV") selectSweep(); else selectStrategy(next as SignalStrategy); }} title="The strategy this card shows and the Scalper trades">
+                <select aria-label="Strategy" value={hedgeView ? "HEDGE_15M" : sweepView ? "SWEEP_REV" : pdlBfView ? "PDL_BF" : strategyId} onChange={(event) => { const next = event.target.value; if (next === "PDL_BF") selectPdlBf(); else if (next === "SWEEP_REV") selectSweep(); else if (next === "HEDGE_15M") selectHedge(); else selectStrategy(next as SignalStrategy); }} title="The strategy this card shows and the Scalper trades">
                   <option value="PDL_BF">Strategy: PDL-BF (Previous Day / 4H Low Breakdown Failure)</option>
                   <option value="VWAP_EMA_SCALP">Strategy: VWAP-EMA Scalper</option>
                   <option value="NIFTY_SNIPER">Strategy: NIFTY Sniper AI</option>
                   <option value="SWEEP_REV">Strategy: NIFTY Sweep Reversal (PDL / PDH / 4H, VIX + Greeks)</option>
+                  <option value="HEDGE_15M">Strategy: 15-Min Hedge (opening call + put buy, 3 indices)</option>
                 </select>
-                {pdlBfView || sweepView ? null : <>
+                {pdlBfView || sweepView || hedgeView ? null : <>
                 {!sniperSelected ? <select aria-label="Risk reward" value={riskReward} onChange={(event) => setRiskReward(event.target.value as RiskReward)} title="Target as a multiple of the stop distance on the index; the premium target follows from delta and gamma">{RR_CHOICES.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select> : null}
                 <button type="button" className="exec-auto-place" onClick={() => document.querySelector(".scalper")?.scrollIntoView({ behavior: "smooth", block: "start" })} title={`Automatic placing runs on the Scalper: Strategy ${strategy.name}, Engine on, Trade Automatic`}>Auto-trade on the Scalper ↓</button>
                 <button type="button" onClick={() => void refresh()} disabled={busy}>{busy ? "…" : "Refresh"}</button>
@@ -951,7 +981,7 @@ export default function ExecutionPage() {
               </div>
             </div>
             <ParallelStrategyControl autoTrader={autoTrader} symbol={symbol} onChange={(status) => setAutoTrader(status as AutoTrader)} onMessage={setMessage} />
-            {sweepView ? <SweepReversalPanel symbol={symbol} onAutoTrader={(status) => setAutoTrader(status as AutoTrader)} onMessage={(text) => { setMessage(text); log(`[Sweep Reversal] ${text}`, "info"); }} /> : pdlBfView ? <PdlBfPanel embedded /> : <>
+            {hedgeView ? <Hedge15Panel autoTrader={autoTrader} onAutoTrader={(status) => setAutoTrader(status as AutoTrader)} onMessage={(text) => { setMessage(text); log(`[15-Min Hedge] ${text}`, "info"); }} /> : sweepView ? <SweepReversalPanel symbol={symbol} onAutoTrader={(status) => setAutoTrader(status as AutoTrader)} onMessage={(text) => { setMessage(text); log(`[Sweep Reversal] ${text}`, "info"); }} /> : pdlBfView ? <PdlBfPanel embedded /> : <>
             <p className="mi-note">{strategy.description}</p>
             {isCommodity(symbol) ? <p className="mi-note"><b>{underlyingName(symbol)} · MCX options on futures.</b> Contracts, lot and tick sizes come from Groww&apos;s instrument list; the chart and VWAP read the nearest future. Entries {entryWindowLabel(symbol)}, square-off {squareOffLabel(symbol)} IST. India VIX does not apply (that criterion and gate are off), premiums refresh with the option chain rather than tick by tick, and charges use the NSE schedule as an approximation.</p> : null}
             {sniperSelected && symbol !== "NIFTY" ? <p className="warning">NIFTY Sniper AI trades NIFTY only (v1). <button type="button" onClick={() => switchIndex("NIFTY")}>Switch to NIFTY</button></p> : null}
@@ -970,7 +1000,7 @@ export default function ExecutionPage() {
               <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} onChange={(event) => void toggleAutoTrader(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>{strategy.name} · {symbol} · paper{sniperSelected ? " · 25% SL / 2x" : ` · ${riskReward}`}</small></label>
               <span className="exec-auto-status">{autoOn || autoTrader?.openTrade ? autoStatus : "Off: confirmed setups wait for you to place them. Turn on to let the server place them automatically, one trade at a time."}</span>
               {autoTrader?.enabled && !autoOtherStrategy && autoTrader.indices.some((index) => index !== symbol) ? <small className="mi-note">Also auto-executing: {autoTrader.indices.filter((index) => index !== symbol).join(", ")}</small> : null}
-              {autoOtherStrategy ? <small className="mi-note">The server is auto-executing {autoTrader?.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper AI" : autoTrader?.strategy === "PDL_BF" ? "PDL-BF (default, see the PDL-BF desk above)" : autoTrader?.strategy === "SWEEP_REV" ? "NIFTY Sweep Reversal" : "VWAP-EMA"} on {autoTrader?.indices.join(", ")}. Turning it on here switches the auto-trader to {strategy.name}.</small> : null}
+              {autoOtherStrategy ? <small className="mi-note">The server is auto-executing {autoTrader?.strategy === "NIFTY_SNIPER" ? "NIFTY Sniper AI" : autoTrader?.strategy === "PDL_BF" ? "PDL-BF (default, see the PDL-BF desk above)" : autoTrader?.strategy === "SWEEP_REV" ? "NIFTY Sweep Reversal" : autoTrader?.strategy === "HEDGE_15M" ? "15-Min Hedge" : "VWAP-EMA"} on {autoTrader?.indices.join(", ")}. Turning it on here switches the auto-trader to {strategy.name}.</small> : null}
             </div>
             {sniperSelected ? <SniperPanel sniper={sniperRead} decision={analysis?.pipeline?.decision} /> : null}
             {!sniperSelected ? <>
@@ -1057,8 +1087,9 @@ export default function ExecutionPage() {
 
         <ScalperDesk symbol={symbol} onSymbolChange={switchIndex} chain={chain} expiry={chainExpiry} spot={quotes[symbol] ?? spot} onLog={log} onAutoChange={setAutoEnabled} refreshSignal={scalperRefresh} vwapScalp={vwapScalp} onPlaceVwapScalp={placeOnScalper} vwapAuto={autoTrader ? { enabled: autoOn, status: autoStatus, onChange: (enabled: boolean) => void toggleAutoTrader(enabled) } : null} pinnedElsewhere={pinnedElsewhere} signalStrategy={strategyId} onSignalStrategyChange={selectStrategy}
           pdlBf={{ selected: pdlBfView, onSelect: selectPdlBf, onLeave: () => setPdlBfView(false), auto: autoTrader ? { enabled: pdlAutoOn, status: pdlStatus, onChange: (enabled: boolean) => void togglePdlBfAuto(enabled) } : null }}
+          hedge15={{ selected: hedgeView, onSelect: selectHedge, onLeave: () => setHedgeView(false), auto: autoTrader ? { enabled: hedgeAutoOn, status: hedgeAutoOn ? (autoTrader.lastByStrategy?.HEDGE_15M?.[symbol]?.text ?? "Waiting for the entry window") : "", onChange: (enabled: boolean) => void toggleHedgeAuto(enabled) } : null }}
           sweepRev={{ selected: sweepView, onSelect: selectSweep, onLeave: () => setSweepView(false), auto: autoTrader ? { enabled: sweepAutoOn, status: sweepStatus, onChange: (enabled: boolean) => void toggleSweepAuto(enabled) } : null }} onSettingsChange={(settings) => void onDeskSettings(settings)} realPositions={livePositions as unknown as LivePositionView[]} onLiveModify={onLiveModify} onLiveExit={onLiveExit}
-          liveMode={{ available: Boolean(live?.auto?.serverEnabled), reason: live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId: armStrategyId, busy: arming, onChange: setLiveMode }} />
+          liveMode={{ available: Boolean(live?.auto?.serverEnabled) && !hedgeView, reason: hedgeView ? "The 15-Min Hedge is paper only" : live?.auto?.serverEnabled ? "" : [...(live?.disabledReasons ?? []), ...(live?.enabled ? ["LIVE_AUTO_EXECUTION_ENABLED is not true"] : [])].join("; ") || "live status unavailable", armed: live?.auto?.armed ?? null, maxLots: live?.auto?.maxLotsPerOrder ?? 1, strategyId: armStrategyId, busy: arming, onChange: setLiveMode }} />
 
         <article className="mi-card exec-orders">
           <div className="exec-tabs" role="tablist">
@@ -1077,7 +1108,7 @@ export default function ExecutionPage() {
                     {live.auto.armed ? <button type="button" className="algo-exit" disabled={arming} onClick={() => void armLive(false)}>Disarm live auto</button> : <>
                       <label>Lots<select value={armLots} onChange={(event) => setArmLots(Number(event.target.value))}>{Array.from({ length: 10 }, (_, index) => index + 1).map((value) => <option key={value} value={value} disabled={value > (live.auto?.maxLotsPerOrder ?? 1)}>{value}{value > (live.auto?.maxLotsPerOrder ?? 1) ? " (above server max)" : ""}</option>)}</select></label>
                       <label className="exec-pin">Trading PIN<input type="password" inputMode="numeric" autoComplete="off" value={armPin} onChange={(event) => setArmPin(event.target.value)} /></label>
-                      <button type="button" className="algo-exit" disabled={arming || armPin.length < 6} onClick={() => void armLive(true)}>Arm {armStrategyName} · {armLots} lot(s)</button>
+                      <button type="button" className="algo-exit" disabled={arming || hedgeView || armPin.length < 6} onClick={() => void armLive(true)}>{hedgeView ? "15-Min Hedge is paper only" : <>Arm {armStrategyName} · {armLots} lot(s)</>}</button>
                     </>}
                   </div>
                 ) : null}
@@ -1105,7 +1136,7 @@ export default function ExecutionPage() {
             <table className="exec-table"><thead><tr><th>Contract</th><th>Strategy</th><th>Qty</th><th>Entry</th><th>LTP</th><th>SL / Target</th><th>P&amp;L</th><th /></tr></thead><tbody>
               {scalperPositions.map((position) => <tr key={position.id} className="exec-row-scalper">
                 <td><b>{position.label}</b><small> {position.underlying}</small></td>
-                <td><small>Smart Scalper · {position.kind}{position.trail ? (position.trail.rule === "SNIPER" ? " · NIFTY Sniper" : " · VWAP-EMA") : ""}{position.signal ? ` · ADX ${position.signal.adx.toFixed(1)}` : ""}</small></td>
+                <td><small>Smart Scalper · {position.kind}{position.trail ? (position.trail.rule === "SNIPER" ? " · NIFTY Sniper" : position.trail.rule === "HEDGE_15M" ? " · 15-Min Hedge" : " · VWAP-EMA") : ""}{position.signal ? ` · ADX ${position.signal.adx.toFixed(1)}` : ""}</small></td>
                 <td>{position.quantity}</td><td>₹{money(position.entry)}</td><td>₹{money(position.value)}</td>
                 <td>₹{money(position.stop)} / ₹{money(position.target)}{position.trail ? <small> {position.trail.stage === "INITIAL" ? "initial SL" : position.trail.stage === "BREAKEVEN" ? "SL at breakeven" : position.trail.stage === "LOCKED" ? (position.trail.rule === "SNIPER" ? "1.2x locked" : "+0.5R locked") : "trailing SL"}</small> : position.trailing ? <small> trailing</small> : null}</td>
                 <td className={position.pnl >= 0 ? "gain" : "loss"}>₹{money(position.pnl)}</td>

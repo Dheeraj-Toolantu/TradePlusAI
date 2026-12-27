@@ -25,12 +25,12 @@ import type { PositionView, ScalperSettings, TrailRule } from "../../../services
  * then exactly one strategy trades and any open engine trade blocks the next entry, as before.
  */
 
-export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER" | "SWEEP_REV";
-export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI", SWEEP_REV: "NIFTY Sweep Reversal" };
+export type AutoStrategy = "PDL_BF" | "VWAP_EMA_SCALP" | "NIFTY_SNIPER" | "SWEEP_REV" | "HEDGE_15M";
+export const AUTO_STRATEGY_NAMES: Record<AutoStrategy, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA", NIFTY_SNIPER: "NIFTY Sniper AI", SWEEP_REV: "NIFTY Sweep Reversal", HEDGE_15M: "15-Min Hedge" };
 /** The Smart Scalper trail rule each strategy's trades carry. */
-export const RULE_OF: Record<AutoStrategy, TrailRule> = { PDL_BF: "PDL_BF", VWAP_EMA_SCALP: "VWAP_EMA", NIFTY_SNIPER: "SNIPER", SWEEP_REV: "SWEEP_REV" };
+export const RULE_OF: Record<AutoStrategy, TrailRule> = { PDL_BF: "PDL_BF", VWAP_EMA_SCALP: "VWAP_EMA", NIFTY_SNIPER: "SNIPER", SWEEP_REV: "SWEEP_REV", HEDGE_15M: "HEDGE_15M" };
 /** Strategies whose server runner manages several / its own open trades: it runs every tick even with a trade open. */
-const SELF_MANAGED = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV"]);
+const SELF_MANAGED = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV", "HEDGE_15M"]);
 /** PDL-BF (Previous Day Low Breakdown Failure) is the default strategy of the auto-trader. */
 export const DEFAULT_AUTO_STRATEGY: AutoStrategy = "PDL_BF";
 /** Bumped when the default strategy changes: a saved config from before is moved onto the new default once. */
@@ -60,11 +60,11 @@ type State = {
 
 // Index options and MCX commodity options; each is traded inside its own session (lib/underlyings).
 const INDICES = new Set(["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL", "GOLD"]);
-export const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { PDL_BF: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]), VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]), SWEEP_REV: new Set(["NIFTY"]) };
-const KNOWN = new Set<AutoStrategy>(["PDL_BF", "VWAP_EMA_SCALP", "NIFTY_SNIPER", "SWEEP_REV"]);
+export const STRATEGY_INDICES: Record<AutoStrategy, Set<string>> = { PDL_BF: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]), VWAP_EMA_SCALP: INDICES, NIFTY_SNIPER: new Set(["NIFTY"]), SWEEP_REV: new Set(["NIFTY"]), HEDGE_15M: new Set(["NIFTY", "BANKNIFTY", "SENSEX"]) };
+const KNOWN = new Set<AutoStrategy>(["PDL_BF", "VWAP_EMA_SCALP", "NIFTY_SNIPER", "SWEEP_REV", "HEDGE_15M"]);
 const strategyOf = (value: unknown): AutoStrategy => (KNOWN.has(value as AutoStrategy) ? value as AutoStrategy : DEFAULT_AUTO_STRATEGY);
 /** Strategies that trade a fixed index set with one switch (their own settings choose the indices). */
-const ALL_INDICES_SWITCH = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV"]);
+const ALL_INDICES_SWITCH = new Set<AutoStrategy>(["PDL_BF", "SWEEP_REV", "HEDGE_15M"]);
 const CONFIG_DOC = ["settings", "vwapAutoTrader"] as const;
 /** Seconds after each minute's close: the 1-minute candle has to be complete in the feed. */
 const AFTER_CLOSE_MS = 6_000;
@@ -150,6 +150,8 @@ export async function vwapAutoTraderTick() {
     if (config.enabled && config.indices.length) runs.push({ strategy: config.strategy, indices: config.indices });
     if (parallel) runs.push({ strategy: config.parallelStrategy!, indices: config.parallelIndices! });
     if (!runs.length) return { skipped: "off" as const };
+    // The 15-Min Hedge has a five-minute entry window: it never waits for the other strategy's scan.
+    if (runs[1]?.strategy === "HEDGE_15M") runs.reverse();
     const results = [];
     for (const run of runs) results.push(await runStrategy(run.strategy, run.indices, parallel));
     // One strategy: its own result, as before. Two: placed if either placed.

@@ -12,6 +12,7 @@ import { getScalper } from "../../../lib/scalper-instance";
 import { ensureScalperMonitor } from "../../../lib/scalper-monitor";
 import { ensureVwapAutoTrader, parallelIgnoreRules, setParallelStrategy, setVwapAutoTrader, vwapAutoTraderStatus, type AutoStrategy } from "../../../lib/vwap-auto-trader";
 import { configureSweepReversalRunner, runSweepReversal } from "../../../lib/sweep-reversal/runner";
+import { configureHedge15Runner, runHedge15 } from "../../../lib/hedge-15m/runner";
 import { journalSniper } from "../../../lib/sniper-journal";
 import { configurePdlBfRunner, runPdlBf } from "../../../lib/pdl-bf/runner";
 import { storedStrikeSamples } from "../../../lib/oi-strike-samples";
@@ -578,6 +579,12 @@ async function placeOnScalper(body: RecordValue, origin: string) {
     configureSweepReversalRunner({ origin });
     const result = await runSweepReversal(underlying, { place: true });
     return NextResponse.json({ ...result, strategy: "SWEEP_REV" }, { status: result.placed || result.waiting ? 200 : result.blockedByOpenTrade ? 409 : 403 });
+  }
+  if (String(body.strategy ?? "").toUpperCase() === "HEDGE_15M") {
+    // 15-Min Opening Hedge: buys a call and a put on the index in the 09:15-09:20 window (paper only).
+    configureHedge15Runner({ origin });
+    const result = await runHedge15(underlying, { place: true });
+    return NextResponse.json({ ...result, strategy: "HEDGE_15M" }, { status: result.placed || result.waiting ? 200 : result.blockedByOpenTrade ? 409 : 403 });
   }
   const strategy = strategyOf(body.strategy);
   const sniper = strategy === SNIPER;
