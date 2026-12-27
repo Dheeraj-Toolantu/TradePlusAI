@@ -27,6 +27,12 @@ const matches = (data: Data, constraint: Constraint) => {
   throw new Error(`firestore-fake: unsupported operator ${constraint.op}`);
 };
 
+// The real SDK rejects a document that holds undefined anywhere (ignoreUndefinedProperties is off).
+const assertDefined = (value: unknown, path: string, field = ""): void => {
+  if (value === undefined) throw Object.assign(new Error(`Unsupported field value: undefined (found in field ${field} in document ${path})`), { code: "invalid-argument" });
+  if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) assertDefined(item, path, field ? `${field}.${key}` : key);
+};
+
 // Fault injection: a test can make writes or reads to a collection hang or fail.
 type Fault = (path: string) => Promise<void> | void;
 const faults: { write?: Fault; read?: Fault } = {};
@@ -49,11 +55,13 @@ vi.mock("firebase/firestore", () => ({
   orderBy: (): Constraint => ({ kind: "orderBy" }),
   serverTimestamp: () => ({ serverTimestamp: true }),
   setDoc: async (ref: DocRef, data: Data, options?: { merge?: boolean }) => {
+    assertDefined(data, `${ref.path}/${ref.id}`);
     await faults.write?.(ref.path);
     const store = bucket(ref.path);
     store.set(ref.id, options?.merge ? { ...(store.get(ref.id) ?? {}), ...structuredClone(data) } : structuredClone(data));
   },
   updateDoc: async (ref: DocRef, data: Data) => {
+    assertDefined(data, `${ref.path}/${ref.id}`);
     const store = bucket(ref.path);
     const existing = store.get(ref.id);
     if (!existing) throw Object.assign(new Error(`No document to update: ${ref.path}/${ref.id}`), { code: "not-found" });

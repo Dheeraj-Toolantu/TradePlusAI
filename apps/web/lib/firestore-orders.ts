@@ -139,10 +139,20 @@ function normalizeTradeSymbol(value: string): string {
   return value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 }
 
+/**
+ * Firestore rejects a whole document when any field is undefined (an untrailed position has no
+ * trailingStop), so those fields are left out. Only plain objects are walked: timestamps stay as they are.
+ */
+function withoutUndefined<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => withoutUndefined(item)) as T;
+  if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => [key, withoutUndefined(item)])) as T;
+}
+
 async function writeOrderToCollections(order: OrderRecord): Promise<void> {
   const collections = Array.from(new Set(tradeCollectionsForStatus(order.status)));
   const payload = {
-    ...order,
+    ...withoutUndefined(order),
     serverCreatedAt: serverTimestamp(),
     updatedAt: new Date().toISOString(),
   };
@@ -198,7 +208,7 @@ export async function updateOrderInFirestore(
       const orderDocRef = doc(db, collectionName, orderId);
       // merge-write rather than updateDoc: the exited collections have no document yet
       // when an order first exits, and updateDoc would fail on a missing document.
-      await setDoc(orderDocRef, { ...merged, updatedAt: new Date().toISOString() }, { merge: true });
+      await setDoc(orderDocRef, { ...withoutUndefined(merged), updatedAt: new Date().toISOString() }, { merge: true });
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code;
       if (code === "permission-denied") {

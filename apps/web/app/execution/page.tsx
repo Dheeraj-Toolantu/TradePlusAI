@@ -858,9 +858,14 @@ export default function ExecutionPage() {
     const open = scalperPositions[0];
     if (!open || pinnedSeen.current === open.id) return;
     pinnedSeen.current = open.id;
-    if (open.underlying !== symbol) switchIndex(open.underlying);
+    // Stay put while this index still has a trade of its own (hedge legs on three indices close one by one).
+    if (scalperPositions.every((position) => position.underlying !== symbol)) switchIndex(open.underlying);
   }, [scalperPositions, switchIndex, symbol]);
-  const pinnedElsewhere = useMemo(() => { const open = scalperPositions.find((position) => position.underlying !== symbol); return open ? { underlying: open.underlying, label: open.label } : null; }, [scalperPositions, symbol]);
+  // Every other index with an open scalper trade (a 15-Min Hedge can hold three at once).
+  const pinnedElsewhere = useMemo(() => {
+    const others = scalperPositions.filter((position) => position.underlying !== symbol);
+    return [...new Set(others.map((position) => position.underlying))].map((underlying) => ({ underlying, label: others.filter((position) => position.underlying === underlying).map((position) => position.label).join(" + ") }));
+  }, [scalperPositions, symbol]);
   const paperPnl = openPaper.reduce((sum, order) => sum + (order.pnl ?? 0), 0) + scalperPositions.reduce((sum, position) => sum + position.pnl, 0);
   const livePositions = live?.positions ?? [];
   const livePnl = livePositions.reduce((sum, order) => sum + (order.pnl ?? 0), 0);

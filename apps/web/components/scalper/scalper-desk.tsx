@@ -67,7 +67,7 @@ function usePremiumBars(contract: ScalperChainRow | null, setBars: (value: Chart
   useEffect(() => { if (premium > 0) setBars((current) => foldTick(current, premium, 1)); }, [premium]);
 }
 
-function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, onAutoChange, refreshSignal = 0, vwapScalp = null, onPlaceVwapScalp, vwapAuto = null, pinnedElsewhere = null, signalStrategy = "VWAP_EMA_SCALP", onSignalStrategyChange, pdlBf = null, sweepRev = null, hedge15 = null, onSettingsChange, realPositions = [], onLiveModify, onLiveExit, liveMode = null }: {
+function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, onAutoChange, refreshSignal = 0, vwapScalp = null, onPlaceVwapScalp, vwapAuto = null, pinnedElsewhere = [], signalStrategy = "VWAP_EMA_SCALP", onSignalStrategyChange, pdlBf = null, sweepRev = null, hedge15 = null, onSettingsChange, realPositions = [], onLiveModify, onLiveExit, liveMode = null }: {
   symbol: string;
   onSymbolChange: (next: string) => void;
   chain: ScalperChainRow[];
@@ -84,7 +84,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   /** Server-side auto-execution of the VWAP-EMA scalper (the algo page owns it); "Automatic" drives it. */
   vwapAuto?: { enabled: boolean; status: string; onChange: (enabled: boolean) => void } | null;
   /** An open scalper trade on another index: the desk offers to show its chart. */
-  pinnedElsewhere?: { underlying: string; label: string } | null;
+  pinnedElsewhere?: Array<{ underlying: string; label: string }>;
   /** The algo page's selected strategy; choosing one here selects it there too. */
   signalStrategy?: SignalStrategy;
   onSignalStrategyChange?: (next: SignalStrategy) => void;
@@ -191,30 +191,36 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   const moneyness = (type: "CALL" | "PUT", offset: number) => offset === 0 ? "ATM" : (type === "CALL" ? offset > 0 : offset < 0) ? `OTM ${Math.abs(offset)}` : `ITM ${Math.abs(offset)}`;
   const premiumOf = useCallback((value: string) => chain.find((row) => norm(row.symbol) === norm(value))?.premium, [chain]);
 
-  // An open trade pins the charts: only the traded contract's chart (its CE or its PE) is shown, and
-  // it stays on that contract until the trade exits at its target, SL or trailing SL, or manually.
-  const lockedLeg = useMemo(() => state.positions.flatMap((position) => position.legs.filter((leg) => leg.side === "BUY"))[0] ?? null, [state.positions]);
-  const lockedSymbol = lockedLeg?.symbol ?? null;
-  const lockedRow = useMemo<ScalperChainRow | null>(() => {
-    if (!lockedLeg) return null;
-    return chain.find((row) => norm(row.symbol) === norm(lockedLeg.symbol))
-      ?? { symbol: lockedLeg.symbol, contract: lockedLeg.contract, expiry: lockedLeg.expiry, strike: lockedLeg.strike, premium: lockedLeg.ltp, bid: 0, ask: 0, openInterest: 0, volume: 0, iv: 0, delta: 0 };
-  }, [chain, lockedLeg]);
-  const chartCall = lockedRow ? (lockedRow.contract === "CALL" ? lockedRow : null) : call;
-  const chartPut = lockedRow ? (lockedRow.contract === "PUT" ? lockedRow : null) : put;
-  const shownViews: View[] = lockedRow ? [lockedRow.contract] : views;
+  // Open trades pin the charts: only the traded contracts are shown (the CE, the PE, or both for a
+  // 15-Min Hedge), each until its trade exits at its target, SL, trailing SL or time exit, or manually.
+  const lockedRows = useMemo(() => {
+    // The book lists every index's open trades; another index's contracts have their own banner.
+    const legs = state.positions.filter((position) => !position.underlying || position.underlying === symbol).flatMap((position) => position.legs.filter((leg) => leg.side === "BUY"));
+    const rowFor = (type: "CALL" | "PUT"): ScalperChainRow | null => {
+      const leg = legs.find((item) => item.contract === type);
+      if (!leg) return null;
+      return chain.find((row) => norm(row.symbol) === norm(leg.symbol))
+        ?? { symbol: leg.symbol, contract: leg.contract, expiry: leg.expiry, strike: leg.strike, premium: leg.ltp, bid: 0, ask: 0, openInterest: 0, volume: 0, iv: 0, delta: 0 };
+    };
+    return { call: rowFor("CALL"), put: rowFor("PUT") };
+  }, [chain, state.positions, symbol]);
+  const pinnedRows = [lockedRows.call, lockedRows.put].filter((row): row is ScalperChainRow => row !== null);
+  const locked = pinnedRows.length > 0;
+  const chartCall = locked ? lockedRows.call : call;
+  const chartPut = locked ? lockedRows.put : put;
+  const shownViews: View[] = locked ? pinnedRows.map((row) => row.contract) : views;
 
   // VWAP-EMA mode: the card and chart of the trade side follow the strike the scalper picked from
   // the OI data. ▲▼ still move it; the next new pick re-centres it.
   const followed = useRef<string | null>(null);
   const pick = vwapMode ? vwapScalp?.selected ?? null : null;
   useEffect(() => {
-    if (lockedSymbol || !pick || followed.current === pick.symbol || !strikes.length) return;
+    if (locked || !pick || followed.current === pick.symbol || !strikes.length) return;
     const index = strikes.indexOf(pick.strike);
     if (index < 0) return;
     followed.current = pick.symbol;
     (pick.type === "CE" ? setCallOffset : setPutOffset)(index - atmIndex);
-  }, [atmIndex, lockedSymbol, pick, strikes]);
+  }, [atmIndex, locked, pick, strikes]);
 
   // ---- data: underlying 1m bars + premium bars for the two selected contracts ----------
   useEffect(() => {
@@ -254,7 +260,7 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
   useEffect(() => { fetch(`/api/scalper?symbol=${symbol}`, { cache: "no-store" }).then((response) => response.json()).then((data) => apply(data, true)).catch(() => undefined); }, [apply, symbol, refreshSignal]);
   // Server-side auto-execution places trades without this tab: while it is on, re-read the book every
   // 10 s (and on return to the tab) so a new position shows here with its SL, target and trail at once.
-  const autoServer = Boolean(vwapAuto?.enabled || (pdlMode && pdlBf?.auto?.enabled) || (sweepMode && sweepRev?.auto?.enabled) || (hedgeMode && hedge15?.auto?.enabled));
+  const autoServer = Boolean(vwapAuto?.enabled || (pdlMode && pdlBf?.auto?.enabled) || (sweepMode && sweepRev?.auto?.enabled) || hedge15?.auto?.enabled);
   useEffect(() => {
     if (!autoServer) return;
     const read = () => { if (document.visibilityState === "visible") fetch(`/api/scalper?symbol=${symbol}`, { cache: "no-store" }).then((response) => response.json()).then((data) => apply(data, true)).catch(() => undefined); };
@@ -505,8 +511,8 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
         <div className="scalper-toolbar">
           <span className="scalper-title">⚡ Scalper <small>paper</small></span>
           <select aria-label="Chart timeframe" value={timeframe} onChange={(event) => setTimeframe(Number(event.target.value) as 1)}>{TIMEFRAMES.map((value) => <option key={value} value={value}>{value}m</option>)}</select>
-          <span className="scalper-views">{(["CALL", "SPOT", "PUT"] as View[]).map((view) => <button key={view} type="button" className={shownViews.includes(view) ? "on" : ""} disabled={Boolean(lockedRow)} title={lockedRow ? "Pinned to the open trade until it exits" : undefined} onClick={() => toggleView(view)}>{view}</button>)}</span>
-          {lockedRow ? <span className="scalper-pinned" title="The chart stays on the traded contract until the target, SL or trailing SL is hit, or you exit">📌 {lockedRow.strike} {lockedRow.contract === "CALL" ? "CE" : "PE"} pinned until exit</span> : null}
+          <span className="scalper-views">{(["CALL", "SPOT", "PUT"] as View[]).map((view) => <button key={view} type="button" className={shownViews.includes(view) ? "on" : ""} disabled={locked} title={locked ? "Pinned to the open trade until it exits" : undefined} onClick={() => toggleView(view)}>{view}</button>)}</span>
+          {locked ? <span className="scalper-pinned" title="Each chart stays on its traded contract until the trade exits">📌 {pinnedRows.map((row) => `${row.strike} ${row.contract === "CALL" ? "CE" : "PE"}`).join(" + ")} pinned until exit</span> : null}
           <button type="button" className="scalper-controls-button" onClick={() => setShowControls((value) => !value)}>⚙ Controls</button>
           <label className="scalper-switch"><input type="checkbox" checked={instant} onChange={(event) => setInstant(event.target.checked)} /><span /> Instant mode</label>
         </div>
@@ -676,7 +682,8 @@ function ScalperDeskView({ symbol, onSymbolChange, chain, expiry, spot, onLog, o
         </div>
         )}
 
-        {pinnedElsewhere ? <div className="scalper-pinned-banner">📌 Open trade on {pinnedElsewhere.underlying}: {pinnedElsewhere.label}. <button type="button" onClick={() => onSymbolChange(pinnedElsewhere.underlying)}>Show its chart</button></div> : null}
+        {!hedgeMode && hedge15?.auto?.enabled ? <p className="scalper-auto-status">⚡ 15-Min Hedge is also on (server, paper): {hedge15.auto.status} <button type="button" className="scalper-link" onClick={hedge15.onSelect}>Open its desk</button></p> : null}
+        {pinnedElsewhere.map((open) => <div key={open.underlying} className="scalper-pinned-banner">📌 Open on {open.underlying}: {open.label}. <button type="button" onClick={() => onSymbolChange(open.underlying)}>Show {open.underlying}</button></div>)}
         <div className="scalper-charts" style={{ gridTemplateColumns: `repeat(${shownViews.length}, minmax(0, 1fr))` }}>
           {shownViews.includes("CALL") && <div className="scalper-chart">{chartHead(chartCall, callBars, callLots)}<PremiumChart bars={tfBars(callBars)} levels={callLevels} riskReward={callBox} /></div>}
           {shownViews.includes("SPOT") && (
