@@ -92,7 +92,7 @@ function RiskControls({ position, onModify }: { position: PositionView; onModify
       <label>Stop loss ₹<input type="number" inputMode="decimal" step="0.05" min="0" value={form.stop} placeholder="none" onChange={(event) => setForm({ ...form, stop: event.target.value })} /></label>
       <label>Target ₹<input type="number" inputMode="decimal" step="0.05" min="0" value={form.target} placeholder="none" onChange={(event) => setForm({ ...form, target: event.target.value })} /></label>
       <label>Trailing SL<select value={form.mode} onChange={(event) => setForm({ ...form, mode: event.target.value as TrailMode })}>
-        {modes.map((mode) => <option key={mode} value={mode}>{mode === "RULE" && position.trail ? `Strategy rule (${position.trail.rule === "SNIPER" ? "NIFTY Sniper" : "VWAP-EMA"})` : MODE_TEXT[mode]}</option>)}
+        {modes.map((mode) => <option key={mode} value={mode}>{mode === "RULE" && position.trail ? `Strategy rule (${position.trail.rule === "SNIPER" ? "NIFTY Sniper" : position.trail.rule === "HEDGE_15M" ? "15-Min Hedge" : "VWAP-EMA"})` : MODE_TEXT[mode]}</option>)}
       </select></label>
       {form.mode === "FIXED" ? <label>Trail by ₹<input type="number" inputMode="decimal" step="0.05" min="0.05" value={form.points} placeholder="e.g. 5" onChange={(event) => setForm({ ...form, points: event.target.value })} /></label> : null}
       {form.mode === "MONEY" ? <>
@@ -137,7 +137,8 @@ export const PositionCard = memo(function PositionCard({ position, closed = fals
   const mode: TrailMode = controls?.mode ?? (position.kind === "MANUAL" ? "OFF" : "RULE");
   const ruleStage = position.trail?.stage ?? (position.trailing ? "TRAILING" : "INITIAL");
   const stage = controls && mode !== "RULE" && STAGE_RANK.indexOf(controls.stage) > STAGE_RANK.indexOf(ruleStage) ? controls.stage : ruleStage;
-  const ruleNext = position.trail
+  // The 15-Min Hedge keeps its stop fixed: there is no next trail step to announce.
+  const ruleNext = position.trail && position.trail.rule !== "HEDGE_15M"
     ? position.trail.rule === "SNIPER"
       ? nextSniperTrailStep({ entry: position.entry, costPerUnit: position.trail.costPerUnit, stage: position.trail.stage, highWater: best })
       : nextTrailStep({ entry: position.entry, risk: position.trail.risk, costPerUnit: position.trail.costPerUnit, stage: position.trail.stage, highWater: best })
@@ -174,7 +175,7 @@ export const PositionCard = memo(function PositionCard({ position, closed = fals
 
       <div className="pos-meta">
         <span>{qty} qty</span>
-        <span>{position.kind}{position.trail ? (position.trail.rule === "SNIPER" ? " · NIFTY Sniper" : " · VWAP-EMA") : ""}</span>
+        <span>{position.kind}{position.trail ? (position.trail.rule === "SNIPER" ? " · NIFTY Sniper" : position.trail.rule === "HEDGE_15M" ? " · 15-Min Hedge" : " · VWAP-EMA") : ""}</span>
         <span title={closed ? "Time in trade" : "Time in trade (live)"}>⏱ {clock(held)}</span>
         {timeLeft !== null && !reachedHalfR ? <span className={timeLeft < 120_000 ? "warn" : ""} title={sniper ? "Closed at 90 min unless the premium reaches 1.25x" : `Closed at ${maxHoldMinutes} min unless the premium reaches +0.5R`}>time stop {timeLeft > 0 ? clock(timeLeft) : "due"}</span> : null}
         {!closed && position.state ? <span title="Position-management state">{position.state.replaceAll("_", " ").toLowerCase()}</span> : null}

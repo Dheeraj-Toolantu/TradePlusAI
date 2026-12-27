@@ -173,7 +173,7 @@ export function SweepReversalPanel({ symbol, onAutoTrader, onMessage }: { symbol
   );
 }
 
-const STRATEGY_NAMES: Record<string, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA Scalper", NIFTY_SNIPER: "NIFTY Sniper AI", SWEEP_REV: "NIFTY Sweep Reversal" };
+const STRATEGY_NAMES: Record<string, string> = { PDL_BF: "PDL-BF", VWAP_EMA_SCALP: "VWAP-EMA Scalper", NIFTY_SNIPER: "NIFTY Sniper AI", SWEEP_REV: "NIFTY Sweep Reversal", HEDGE_15M: "15-Min Hedge" };
 type ParallelStatus = { enabled: boolean; strategy: string; indices: string[]; parallelStrategy?: string | null; parallelEnabled?: boolean; parallelIndices?: string[]; parallelOpenTrade?: { label: string } | null };
 
 /**

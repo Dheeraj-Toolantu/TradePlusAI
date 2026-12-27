@@ -454,3 +454,15 @@
 .pdl-bf-table td.pdl-bf-note { white-space: normal; min-width: 220px; color: #8a9ba0; }
 .pdl-bf-alerts { margin: 0; padding: 0 0 0 16px; max-height: 320px; overflow: auto; font-size: 12px; display: grid; gap: 4px; }
 .pdl-bf-backtest ul { margin: 4px 0 0; padding-left: 16px; }
+
+/* 15-Min Opening Hedge desk */
+.hedge15 .pdlbf-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.hedge15 button { padding: 6px 12px; color: var(--text); border: 1px solid #25505f; border-radius: 5px; background: #0d2a37; cursor: pointer; }
+.hedge15 button.active { border-color: #22d59b; background: #12463f; }
+.hedge15 button:disabled { opacity: .5; cursor: default; }
+.hedge15 .exec-auto > button { justify-self: start; }
+.hedge15 .pdlbf-table { width: 100%; }
+.hedge15 .pdlbf-table th:first-child, .hedge15 .pdlbf-table td:first-child { text-align: left; }
+.hedge15 .pdlbf-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.hedge15 .pdlbf-fields label { display: grid; gap: 4px; color: #b9c8cc; font-size: 12px; }
+.hedge15 .pdlbf-fields input:not([type="checkbox"]) { width: 100%; padding: 6px 8px; color: var(--text); border: 1px solid #25505f; border-radius: 5px; background: #0f1719; }

@@ -77,6 +77,8 @@ export type OrderRecord = {
   moneyTrail?: { stopLoss: number; trigger: number; firstStop: number; step: number; target: number };
   /** The trade's own hard max-loss exit (₹), when the trader chose the lots. */
   maxLoss?: number;
+  /** Time exit (ISO): the 15-Min Hedge closes a leg still open at this time. */
+  exitBy?: string;
   /** PDL-BF 1-minute trade's scale-out: T1 lot, T2 lot (or breakeven), the last lot trailed (never below breakeven). */
   ladder?: { t1: { price: number; quantity: number; done: boolean }; t2: { price: number; quantity: number; done: boolean }; breakeven: number; trailGap: number };
   /** Sweep Reversal: the NIFTY entry, stop (tightened as the trade is managed) and target (0 = trail only). */
