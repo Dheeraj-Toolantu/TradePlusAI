@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { Hedge15Backtest } from "./hedge-15m-backtest";
 
 /**
  * 15-Min Opening Hedge desk (paper): in the opening window the server buys one call and one put on NIFTY,
@@ -20,7 +21,7 @@ type Dashboard = {
 };
 
 const INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
-const TABS = ["Strikes", "Open legs", "History", "Settings"] as const;
+const TABS = ["Strikes", "Open legs", "History", "Backtest", "Settings"] as const;
 const FIELDS = [["lots", "Lots per leg", 1], ["stopPoints", "Stop loss (points)", 0.5], ["targetPoints", "Target (points)", 0.5], ["holdMinutes", "Time exit (minutes)", 1]] as const;
 const n = (value: number | null | undefined) => (value === null || value === undefined || !Number.isFinite(value) ? "--" : value.toLocaleString("en-IN", { maximumFractionDigits: 2 }));
 const ist = (value: string | undefined) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? new Date(ms + 330 * 60_000).toISOString().slice(11, 16) : "--"; };
@@ -104,6 +105,8 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
         <table className="pdlbf-table"><thead><tr><th>Date</th><th>Index</th><th>Legs</th><th>Net</th></tr></thead>
           <tbody>{data?.journal.length ? data.journal.map((row) => <tr key={row.id}><td>{row.tradingDate} {ist(row.entryTime)}</td><td>{row.underlying}</td><td>{row.legs.length ? row.legs.map((leg) => <div key={leg.positionId}>{leg.symbol} × {leg.quantity} · ₹{n(leg.entry)} → {leg.exitPrice === undefined ? "open" : `₹${n(leg.exitPrice)}`} <small>{leg.exitReason?.replaceAll("_", " ").toLowerCase()}</small></div>) : <small>cancelled: one leg was refused</small>}</td><td className={tone(row.netPnl)}>{row.netPnl === null ? row.status.toLowerCase() : `₹${n(row.netPnl)}`}</td></tr>) : <tr><td colSpan={4}>No hedges yet.</td></tr>}</tbody></table>
       </> : null}
+
+      {tab === "Backtest" ? <Hedge15Backtest slippageNote="Every buy and sell includes the paper slippage (0.3% unless changed on the server), brokerage, taxes and exchange charges." /> : null}
 
       {tab === "Settings" && config ? <div className="pdlbf-config">
         <div className="pdlbf-fields">
