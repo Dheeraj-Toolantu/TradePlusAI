@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hedge15Config, selectHedge, type HedgeRow } from "../../services/strategy/src/hedge-15m/hedge-selector";
 import { bs, yearsToExpiry } from "../../services/strategy/src/sweep-reversal/option-selector";
+import { firestoreFake } from "../setup/firestore-fake";
 import { SmartScalper, valueOption, type ScalperPlan } from "../../services/paper-trading/src/smart-scalper";
 
 /** 15-Min Opening Hedge: BUY a call + a put, 3 lots each, SL 5 / target 10 points a leg, 09:15-09:20, 15-minute time exit. */
@@ -87,6 +88,15 @@ describe("Smart Scalper HEDGE_15M rule", () => {
     expect((await idle()).exited).toHaveLength(0);
     clock.now = new Date(at("09:31:10"));
     expect((await idle()).exited.map((item) => item.exitReason)).toEqual(["TIME_EXIT", "TIME_EXIT"]);
+  });
+  it("is saved to Firestore, so both legs survive a server restart with their levels and time exit", async () => {
+    const { clock, legs } = await open();
+    const restarted = new SmartScalper({ now: () => clock.now, slippagePct: 0.003 });
+    await vi.waitFor(async () => expect(firestoreFake.documents("openTrade")).toHaveLength(2));
+    await restarted.manage({ symbol: "NIFTY", spot: 0, bars: [], contracts: [] });
+    const { positions } = await restarted.snapshot("NIFTY");
+    expect(positions.map((item) => [item.entry, item.stop, item.target, item.trail?.rule, item.kind]).sort()).toEqual(legs.map((leg) => [leg.entry, leg.stop, leg.target, "HEDGE_15M", "HEDGE"]).sort());
+    expect(positions.every((item) => item.exitBy === new Date(at("09:31:10")).toISOString())).toBe(true);
   });
   it("does not use up the trade cap or start the loss cool-down of the other strategies", async () => {
     const { scalper, tick } = await open();

@@ -12,8 +12,8 @@ const ist = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleTim
 
 export const STAGE_TEXT: Record<string, string> = { INITIAL: "Initial SL", BREAKEVEN: "Breakeven", LOCKED: "+0.5R locked", TRAILING: "Trailing" };
 const EXIT_TEXT: Record<string, string> = {
-  TARGET: "Target hit", SPOT_TARGET: "Index target hit", STOP_LOSS: "Stop loss hit", BREAKEVEN_STOP: "Breakeven stop", LOCKED_PROFIT_STOP: "Locked-profit stop",
-  TRAILING_STOP: "Trailing stop", EMA9_LOST: "Momentum lost (9 EMA)", SPOT_LEVEL_BROKEN: "Index level broken", SCALP_TIME_STOP: "Time stop",
+  TARGET: "Target hit", TARGET_HIT: "Target hit", STOPLOSS_HIT: "Stop loss hit", SPOT_TARGET: "Index target hit", STOP_LOSS: "Stop loss hit", BREAKEVEN_STOP: "Breakeven stop", LOCKED_PROFIT_STOP: "Locked-profit stop",
+  TRAILING_STOP: "Trailing stop", EMA9_LOST: "Momentum lost (9 EMA)", SPOT_LEVEL_BROKEN: "Index level broken", SCALP_TIME_STOP: "Time stop", TIME_EXIT: "Time exit",
   MAX_LOSS_PER_TRADE: "Max loss per trade", SQUARE_OFF_15_15: "15:15 square-off", SQUARE_OFF_15_30: "15:30 square-off", SCALE_OUT_T1: "T1 lot booked", SCALE_OUT_T2: "T2 lot booked", MANUAL: "Manual exit", RUNNER_STOP: "Runner stop (ran past target)", PARTIAL_1_5X: "Partial booked at 1.5x",
 };
 const STAGE_RANK = ["INITIAL", "BREAKEVEN", "LOCKED", "TRAILING"];
@@ -154,6 +154,8 @@ export const PositionCard = memo(function PositionCard({ position, closed = fals
   // NIFTY Sniper: its own 90-minute stop for a trade that has not reached 1.25x.
   const sniper = position.trail?.rule === "SNIPER";
   const timeLeft = !closed && position.kind === "SCALP" && risk ? (sniper ? 90 : maxHoldMinutes) * 60_000 - held : null;
+  // The 15-Min Hedge closes at a set time whatever the premium did.
+  const exitIn = !closed && position.exitBy ? Date.parse(position.exitBy) - now : null;
   const reachedHalfR = sniper ? best >= position.entry * 1.25 : risk ? best - position.entry >= risk * 0.5 : false;
 
   // Ladder: from the lowest of (initial stop, worst, ltp) to the highest of (target, best, ltp).
@@ -178,6 +180,7 @@ export const PositionCard = memo(function PositionCard({ position, closed = fals
         <span>{position.kind}{position.trail ? (position.trail.rule === "SNIPER" ? " · NIFTY Sniper" : position.trail.rule === "HEDGE_15M" ? " · 15-Min Hedge" : " · VWAP-EMA") : ""}</span>
         <span title={closed ? "Time in trade" : "Time in trade (live)"}>⏱ {clock(held)}</span>
         {timeLeft !== null && !reachedHalfR ? <span className={timeLeft < 120_000 ? "warn" : ""} title={sniper ? "Closed at 90 min unless the premium reaches 1.25x" : `Closed at ${maxHoldMinutes} min unless the premium reaches +0.5R`}>time stop {timeLeft > 0 ? clock(timeLeft) : "due"}</span> : null}
+        {exitIn !== null ? <span className={exitIn < 120_000 ? "warn" : ""} title={`Closed at ${ist(position.exitBy)} IST if neither the stop nor the target is hit`}>time exit {exitIn > 0 ? clock(exitIn) : "due"}</span> : null}
         {!closed && position.state ? <span title="Position-management state">{position.state.replaceAll("_", " ").toLowerCase()}</span> : null}
         <span>in {ist(position.openedAt)}{closed && position.exitAt ? ` · out ${ist(position.exitAt)}` : ""}</span>
       </div>
