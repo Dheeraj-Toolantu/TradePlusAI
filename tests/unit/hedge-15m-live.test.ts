@@ -95,7 +95,7 @@ describe("15-Min Hedge at the opening bell", () => {
     for (const reset of [resetHedgeLive, resetHedgeLiveChain, resetHedge15Runner, resetVwapAutoTrader]) reset();
     socket = fakeSocket();
     rest = vi.fn(async (index: string) => (index === "NIFTY" ? { spot: 25_950, updatedAt: Date.now(), contracts: rows(25_950) } : null));
-    configureHedge15Runner({ origin: "http://test", deps: { chain: rest as never, tradedToday: async () => false, now: () => Date.now(), safety: () => null, slippagePct: 0.003, store: { loadConfig: async () => ({ indices: ["NIFTY"] }), saveConfig: async () => undefined, listJournal: async () => [], saveJournal: async () => undefined } } });
+    configureHedge15Runner({ origin: "http://test", deps: { chain: rest as never, tradedToday: async () => false, now: () => Date.now(), safety: () => null, slippagePct: 0.003, store: { loadConfig: async () => ({ indices: ["NIFTY"], maxTrades: 2 }), saveConfig: async () => undefined, listJournal: async () => [], saveJournal: async () => undefined } } });
     ensureVwapAutoTrader("http://test", {
       place: async ({ underlying }) => { const result = await runHedge15(underlying); return { status: 200, body: result as unknown as Record<string, unknown> }; },
       openTrade: async () => null, now: () => Date.now(), save: async () => undefined,
@@ -143,7 +143,7 @@ describe("15-Min Hedge at the opening bell", () => {
     vi.setSystemTime(at("09:15:00") + 400); index(26_010); all(26_010); await hedgeLiveTick(Date.now()); await new Promise((resolve) => setTimeout(resolve, 5));
     await pass("09:15:02"); await pass("09:15:03");
     expect(socket.connect).toHaveBeenCalledTimes(1);
-    expect(socket.topics.size).toBe(3); // only the index and the two legs are followed now
+    expect(socket.topics.size).toBe(1 + STRIKES.length * 2); // the chain stays ready for the next trade
     const [first, second] = await open();
     trade(first.legs[0].symbol, first.target! + 0.05);
     trade(first.legs[0].symbol, first.entry); // back again at once: the target tick counted
@@ -151,6 +151,15 @@ describe("15-Min Hedge at the opening bell", () => {
     trade(second.legs[0].symbol, second.stop!);
     const closed = (await getScalper().snapshot("NIFTY")).closed;
     expect(closed.map((leg) => leg.exitReason).sort()).toEqual(["STOPLOSS_HIT", "TARGET_HIT"]);
+    // Both legs closed: the second trade follows from live prices; it is the last one here (maxTrades 2).
+    vi.setSystemTime(at("09:15:05")); index(26_010); all(26_010); await pass("09:15:05");
+    expect(await open()).toHaveLength(2);
+    await getScalper().exit("NIFTY", "ALL");
+    vi.setSystemTime(at("09:15:08")); index(26_010); all(26_010); await pass("09:15:08");
+    expect(await open()).toEqual([]);
+    expect((await hedge15Dashboard()).journal.map((item) => item.id)).toEqual([`HEDGE15-${DAY}-NIFTY-2`, `HEDGE15-${DAY}-NIFTY`]);
+    expect(socket.topics.size).toBe(0);
+    expect(socket.connect).toHaveBeenCalledTimes(1);
   });
   it("waits up to 3 seconds for the strikes near the money, then picks from those that traded", async () => {
     await pass("09:14:00"); await pass("09:14:01");

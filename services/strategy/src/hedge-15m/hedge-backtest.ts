@@ -1,7 +1,7 @@
 import { estimateHalfSpread } from "../option-spread";
 import { optionCharges } from "../pdl-bf/pdl-bf-engine";
 import { bs, yearsToExpiry } from "../sweep-reversal/option-selector";
-import { selectHedge, type Hedge15Config, type HedgeRow } from "./hedge-selector";
+import { HEDGE_DAILY_LOSS, selectHedge, type Hedge15Config, type HedgeRow } from "./hedge-selector";
 
 /**
  * Historical replay of the 15-Min Opening Hedge on 1-minute option candles. Pure functions, no I/O.
@@ -11,6 +11,8 @@ import { selectHedge, type Hedge15Config, type HedgeRow } from "./hedge-selector
  *    and the open interest of the last completed candle. IV and delta are solved from the premium.
  *  - Fill: estimated ask + slippage, rounded up to a tick; stop and target are points from that fill.
  *  - Exit: stop, target, or the first open at / after the time exit; then slippage and all charges.
+ *  - Up to `maxTrades` hedges per index a day: the next entry is the first minute after both legs have closed,
+ *    still inside the window, and none once the day's loss limit is reached (as live).
  *  - A 1-minute candle that touches both the stop and the target does not say which came first. The main result
  *    assumes the STOP (worst case); `netIfTargetFirst` assumes the target. The truth lies between the two.
  */
@@ -80,11 +82,13 @@ function walk(bars: HedgeBar[], from: number, levels: { stop: number; target: nu
   return { price: last?.close ?? levels.stop, time: last?.time ?? from, reason: "TIME" as const, ambiguous: false };
 }
 
-export function replayHedgeDay(day: HedgeBacktestDay, config: Hedge15Config, slippagePct: number): { trade: BacktestHedge } | { skipped: string } {
+export function replayHedgeDay(day: HedgeBacktestDay, config: Hedge15Config, slippagePct: number): { trades: BacktestHedge[] } | { skipped: string } {
+  const trades: BacktestHedge[] = [];
+  let freeFrom = 0;
   let reason = "no index candle in the entry window (exchange holiday or missing data)";
   for (let minute = config.entryStartMinutes; minute < config.entryEndMinutes; minute += 1) {
     const spotBar = day.spot.find((bar) => minuteOf(bar.time) === minute);
-    if (!spotBar) continue;
+    if (!spotBar || spotBar.time < freeFrom) continue;
     const time = spotBar.time; const spot = spotBar.open;
     const rows = rowsAt(day, time, spot);
     if (!rows.length) { reason = "no option candles for this day"; continue; }
@@ -107,9 +111,12 @@ export function replayHedgeDay(day: HedgeBacktestDay, config: Hedge15Config, sli
     };
     const legs: [BacktestLeg, BacktestLeg] = [leg(selection.best.call), leg(selection.best.put)];
     const sum = (key: "net" | "charges" | "netIfTargetFirst") => round2(legs[0][key] + legs[1][key]);
-    return { trade: { date: day.date, underlying: day.underlying, entryTime: time, spot, score: selection.best.score, legs, net: sum("net"), charges: sum("charges"), netIfTargetFirst: sum("netIfTargetFirst") } };
+    trades.push({ date: day.date, underlying: day.underlying, entryTime: time, spot, score: selection.best.score, legs, net: sum("net"), charges: sum("charges"), netIfTargetFirst: sum("netIfTargetFirst") });
+    if (trades.length >= config.maxTrades) break;
+    // Exits happen somewhere inside their candle: the next entry is the following minute's open.
+    freeFrom = Math.max(...legs.map((item) => item.exitTime)) + 60;
   }
-  return { skipped: reason };
+  return trades.length ? { trades } : { skipped: reason };
 }
 
 function statsOf(trades: BacktestHedge[]): HedgeStats {
@@ -132,12 +139,18 @@ function statsOf(trades: BacktestHedge[]): HedgeStats {
 }
 
 export function backtestHedge15(days: HedgeBacktestDay[], config: Hedge15Config, slippagePct: number): HedgeBacktestResult {
-  const trades: BacktestHedge[] = []; const skipped: HedgeBacktestResult["skipped"] = [];
+  const all: BacktestHedge[] = []; const skipped: HedgeBacktestResult["skipped"] = [];
   for (const day of days) {
     const result = replayHedgeDay(day, config, slippagePct);
-    if ("trade" in result) trades.push(result.trade); else skipped.push({ date: day.date, underlying: day.underlying, reason: result.skipped });
+    if ("trades" in result) all.push(...result.trades); else skipped.push({ date: day.date, underlying: day.underlying, reason: result.skipped });
   }
-  trades.sort((a, b) => a.entryTime - b.entryTime || a.underlying.localeCompare(b.underlying));
+  all.sort((a, b) => a.entryTime - b.entryTime || a.underlying.localeCompare(b.underlying));
+  const trades: BacktestHedge[] = [];
+  for (const trade of all) {
+    const realised = trades.filter((item) => item.date === trade.date).flatMap((item) => item.legs).filter((leg) => leg.exitTime < trade.entryTime).reduce((sum, leg) => sum + leg.net + leg.charges, 0);
+    if (realised > -HEDGE_DAILY_LOSS) trades.push(trade);
+    else skipped.push({ date: trade.date, underlying: trade.underlying, reason: `no entry at ${clock(minuteOf(trade.entryTime))}: the day's ₹${HEDGE_DAILY_LOSS.toLocaleString("en-IN")} loss limit was reached` });
+  }
   const entryMinutes: Record<string, number> = {};
   for (let minute = config.entryStartMinutes; minute < config.entryEndMinutes; minute += 1) entryMinutes[clock(minute)] = trades.filter((trade) => minuteOf(trade.entryTime) === minute).length;
   return { trades, skipped, total: statsOf(trades), byIndex: Object.fromEntries([...new Set(days.map((day) => day.underlying))].map((index) => [index, statsOf(trades.filter((trade) => trade.underlying === index))])), entryMinutes };

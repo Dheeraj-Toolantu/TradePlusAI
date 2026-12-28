@@ -667,7 +667,7 @@ export class SmartScalper {
     }
   }
 
-  /** Entries that count toward the desk's trade cap: hedge legs have their own cap (one hedge per index a day). */
+  /** Entries that count toward the desk's trade cap: hedge legs have their own cap (their own setting, per index a day). */
   private cappedTrades() { return this.tradesToday - this.positions.filter((position) => position.trail?.rule === "HEDGE_15M" && istDay(new Date(position.openedAt)) === this.tradeDate).length; }
 
   private dailyBlock(settings: ScalperSettings): string | undefined {

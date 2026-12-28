@@ -10,7 +10,7 @@ import { Hedge15Backtest } from "./hedge-15m-backtest";
 type Leg = { symbol: string; type: "CE" | "PE"; strike: number; premium: number; ask: number; delta: number; entryCost: number; oiShare: number; pointsToTarget: number; pointsToStop: number; lotSize: number };
 type Pair = { call: Leg; put: Leg; score: number; beyondWall: string[] };
 type Selection = { ok: boolean; reason: string; spot: number; atm: number | null; expectedMove: number | null; best: Pair | null; alternatives: Pair[] };
-type Config = { indices: string[]; lots: number; stopPoints: number; targetPoints: number; entryStartMinutes: number; entryEndMinutes: number; holdMinutes: number };
+type Config = { indices: string[]; lots: number; stopPoints: number; targetPoints: number; entryStartMinutes: number; entryEndMinutes: number; holdMinutes: number; maxTrades?: number };
 type Position = { id: string; label: string; underlying: string; entry: number; value: number; stop: number | null; target: number | null; quantity: number; pnl: number; exitBy?: string };
 type LegRecord = { positionId: string; symbol: string; quantity: number; entry: number; exitPrice?: number; exitReason?: string; netPnl?: number };
 type Record15 = { id: string; tradingDate: string; underlying: string; entryTime: string; status: string; legs: LegRecord[]; netPnl: number | null };
@@ -23,7 +23,7 @@ type Dashboard = {
 
 const INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
 const TABS = ["Strikes", "Open legs", "History", "Backtest", "Settings"] as const;
-const FIELDS = [["lots", "Lots per leg", 1], ["stopPoints", "Stop loss (points)", 0.5], ["targetPoints", "Target (points)", 0.5], ["holdMinutes", "Time exit (minutes)", 1]] as const;
+const FIELDS = [["lots", "Lots per leg", 1], ["stopPoints", "Stop loss (points)", 0.5], ["targetPoints", "Target (points)", 0.5], ["holdMinutes", "Time exit (minutes)", 1], ["maxTrades", "Max trades a day (per index, up to 5)", 1]] as const;
 const n = (value: number | null | undefined) => (value === null || value === undefined || !Number.isFinite(value) ? "--" : value.toLocaleString("en-IN", { maximumFractionDigits: 2 }));
 const ist = (value: string | undefined, end = 16) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? new Date(ms + 330 * 60_000).toISOString().slice(11, end) : "--"; };
 const clock = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
@@ -77,12 +77,12 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
       : live.state === "error" || live.problem ? `Live feed (WebSocket) not available: ${live.detail ?? live.problem}. Prices are requested every few seconds instead.`
         : autoOn && data ? `Live feed (WebSocket) opens at ${clock(data.config.entryStartMinutes - 5)} IST on trading days` : "Live feed (WebSocket) is off while the strategy is off";
   const config = data ? { ...data.config, ...draft } : null;
-  const valid = config && config.indices.length > 0 && config.entryEndMinutes > config.entryStartMinutes && FIELDS.every(([key]) => Number(config[key]) > 0);
+  const valid = config && config.indices.length > 0 && config.entryEndMinutes > config.entryStartMinutes && FIELDS.every(([key]) => Number(config[key]) > 0) && Number(config.maxTrades) <= 5;
   const saveSettings = async () => { if (await run({ action: "config", config: draft })) { setDraft({}); onMessage?.("15-Min Hedge settings saved"); } };
 
   return (
     <div className="pdlbf hedge15">
-      <p className="mi-note">Paper only · once a day per index. Between <b>{data?.entryWindow ?? "09:15-09:20 IST"}</b> the smart hedge engine picks one <b>call</b> and one <b>put</b> on each index and buys <b>{n(data?.config.lots ?? 3)} lots</b> of both. Every leg has its own stop of <b>{n(data?.config.stopPoints ?? 5)} points</b> and target of <b>{n(data?.config.targetPoints ?? 10)} points</b> from its fill; a leg still open after <b>{n(data?.config.holdMinutes ?? 15)} minutes</b> is closed.</p>
+      <p className="mi-note">Paper only · up to <b>{n(data?.config.maxTrades ?? 5)} trades</b> a day per index, one after the other. Between <b>{data?.entryWindow ?? "09:15-09:20 IST"}</b> the smart hedge engine picks one <b>call</b> and one <b>put</b> on each index and buys <b>{n(data?.config.lots ?? 3)} lots</b> of both. Every leg has its own stop of <b>{n(data?.config.stopPoints ?? 5)} points</b> and target of <b>{n(data?.config.targetPoints ?? 10)} points</b> from its fill; a leg still open after <b>{n(data?.config.holdMinutes ?? 15)} minutes</b> is closed. The next trade on an index starts once both legs are closed, if the entry window is still open.</p>
       {error ? <p className="loss" role="alert">{error}</p> : null}
       <div className={`exec-auto${autoOn ? " on" : ""}`} role="group" aria-label="15-Min Hedge auto-execute">
         <label className="exec-auto-switch"><input type="checkbox" checked={autoOn} disabled={busy || !data} onChange={(event) => void toggleAuto(event.target.checked)} /><span /> <b>Auto-execute on Scalper</b> <small>{data?.config.indices.join(", ") ?? "NIFTY, BANKNIFTY, SENSEX"} · paper{asParallel ? " · in parallel" : ""}</small></label>
@@ -119,7 +119,7 @@ export function Hedge15Panel({ autoTrader, onAutoTrader, onMessage }: { autoTrad
 
       {tab === "Settings" && config ? <div className="pdlbf-config">
         <div className="pdlbf-fields">
-          {FIELDS.map(([key, label, step]) => <label key={key}>{label}<input type="number" min={step} step={step} value={config[key] || ""} onChange={(event) => setDraft((current) => ({ ...current, [key]: Number(event.target.value) }))} /></label>)}
+          {FIELDS.map(([key, label, step]) => <label key={key}>{label}<input type="number" min={step} max={key === "maxTrades" ? 5 : undefined} step={step} value={config[key] || ""} onChange={(event) => setDraft((current) => ({ ...current, [key]: Number(event.target.value) }))} /></label>)}
           {([["entryStartMinutes", "Entry from (IST)"], ["entryEndMinutes", "Entry until (IST)"]] as const).map(([key, label]) => <label key={key}>{label}<input type="time" min="09:15" max="15:20" value={clock(config[key])} onChange={(event) => { if (event.target.value) setDraft((current) => ({ ...current, [key]: minutesOf(event.target.value) })); }} /></label>)}
           {INDICES.map((index) => <label key={index}><span><input type="checkbox" checked={config.indices.includes(index)} onChange={(event) => setDraft((current) => ({ ...current, indices: INDICES.filter((item) => (item === index ? event.target.checked : config.indices.includes(item))) }))} /> {index}</span></label>)}
         </div>

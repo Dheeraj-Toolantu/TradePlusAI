@@ -221,7 +221,7 @@ async function runStrategy(strategy: AutoStrategy, indices: string[], parallel: 
 /**
  * The 15-Min Hedge has five minutes to enter, and a minute's pass can be late or miss a feed that is still
  * waking up. From 09:15 to 09:20 IST it is therefore also tried every 15 seconds, independently of the other
- * strategy's scan. The runner keeps it to one hedge per index per day and checks its own entry window.
+ * strategy's scan. The runner keeps to its trades per index per day and checks its own entry window.
  * `ready`: the indices whose opening prices have just arrived on the WebSocket (hedge-15m/live.ts); they are tried
  * at once. Each index runs on its own, so a slow one never holds up another.
  */

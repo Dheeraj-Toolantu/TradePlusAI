@@ -126,7 +126,7 @@ describe("15-Min Hedge runner", () => {
     return { runner, saved, chainOf, scalper: getScalper() };
   };
 
-  it("buys 3 lots of a call and a put on each index, once a day, and journals the result", async () => {
+  it("buys 3 lots of a call and a put on each index, up to 5 times a day one after the other, and journals the result", async () => {
     const { runner, saved, scalper } = await setup();
     for (const index of Object.keys(SPECS)) expect(await runner.runHedge15(index)).toMatchObject({ placed: true });
     const { positions } = await scalper.snapshot();
@@ -141,7 +141,15 @@ describe("15-Min Hedge runner", () => {
     await expect(runner.setHedge15Config({ lots: 1 })).rejects.toThrow(/is open/);
     await scalper.exit("NIFTY", "ALL");
     await vi.waitFor(() => expect(saved.get(`HEDGE15-${DAY}-NIFTY`)).toMatchObject({ status: "CLOSED", netPnl: expect.any(Number) }));
-    expect((await runner.runHedge15("NIFTY")).summary).toMatch(/closed.*next trading day/);
+    for (let trade = 2; trade <= 5; trade += 1) {
+      expect(await runner.runHedge15("NIFTY")).toMatchObject({ placed: true });
+      expect((await runner.runHedge15("NIFTY")).summary).toMatch(new RegExp(`hedge ${trade} of 5 is open`));
+      await scalper.exit("NIFTY", "ALL");
+      await vi.waitFor(() => expect(saved.get(`HEDGE15-${DAY}-NIFTY-${trade}`)).toMatchObject({ status: "CLOSED" }));
+    }
+    expect(await runner.runHedge15("NIFTY")).toMatchObject({ placed: false, waiting: true });
+    expect((await runner.runHedge15("NIFTY")).summary).toMatch(/5 of 5 hedges closed.*next trading day/);
+    expect(saved.size).toBe(7);
   });
   it.each([["before the open", "09:14:59", DAY], ["at 09:20", "09:20:00", DAY], ["on a Saturday", "09:16:00", "2026-11-07"]])("does not trade %s", async (_name, time, day) => {
     vi.setSystemTime(at(time, day));
