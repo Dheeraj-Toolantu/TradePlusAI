@@ -63,7 +63,7 @@ async function prepare(underlying: string, now: number) {
 export async function hedgeLiveTick(now = Date.now()): Promise<number> {
   // First, so that the socket stays open when the entry chain is released right after a fill.
   await followLegs().catch((error: unknown) => { state.lastError = error instanceof Error ? error.message : String(error); });
-  const { config, done } = await hedge15Settings(now);
+  const { config, done, open } = await hedge15Settings(now);
   const { weekday, minutes } = istClock(now);
   const active = await hedgeIndices();
   const near = weekday >= 1 && weekday <= 5 && minutes >= config.entryStartMinutes - PREPARE_MINUTES && minutes < config.entryEndMinutes;
@@ -77,7 +77,7 @@ export async function hedgeLiveTick(now = Date.now()): Promise<number> {
     if (state.warmedOn !== today) { state.warmedOn = today; void warmHedgeRoute(); }
   }
   if (inside) for (const index of wanted) {
-    if (now - (state.entered[index] ?? 0) < ENTRY_RETRY_MS || !liveHedgeChain(index, now)?.ready) continue;
+    if (open.includes(index) || now - (state.entered[index] ?? 0) < ENTRY_RETRY_MS || !liveHedgeChain(index, now)?.ready) continue;
     state.entered[index] = now;
     void hedgeWindowTick([index]).catch(() => undefined);
   }

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GrowwTransport } from "../../adapters/groww/src/groww-adapter";
 import { parseGrowwOption, startHedgeBacktest, type HedgeBacktestDeps } from "../../apps/web/lib/hedge-15m/backtest";
 import { ensureVwapAutoTrader, hedgeWindowTick, resetVwapAutoTrader, setVwapAutoTrader, vwapAutoTraderStatus, type AutoTraderDeps } from "../../apps/web/lib/vwap-auto-trader";
-import { impliedVol, replayHedgeDay, type HedgeBacktestDay, type HedgeBar } from "../../services/strategy/src/hedge-15m/hedge-backtest";
+import { backtestHedge15, impliedVol, replayHedgeDay, type HedgeBacktestDay, type HedgeBar } from "../../services/strategy/src/hedge-15m/hedge-backtest";
 import { hedge15Config } from "../../services/strategy/src/hedge-15m/hedge-selector";
 import { bs, yearsToExpiry } from "../../services/strategy/src/sweep-reversal/option-selector";
 
@@ -22,7 +22,7 @@ function day(change: (type: "CE" | "PE", bars: HedgeBar[]) => HedgeBar[] = (_typ
     contracts: STRIKES.flatMap((strike) => (["CE", "PE"] as const).map((type) => ({ symbol: `NSE-NIFTY-10Nov26-${strike}-${type}`, type, strike, expiry: EXPIRY, lotSize: 65, bars: change(type, times.map((time) => flat(time, premium(type, strike, at("09:15"))))) }))),
   };
 }
-const trade = (input: HedgeBacktestDay, over = {}) => { const result = replayHedgeDay(input, { ...config, ...over }, SLIP); if (!("trade" in result)) throw new Error(result.skipped); return result.trade; };
+const trade = (input: HedgeBacktestDay, over = {}) => { const result = replayHedgeDay(input, { ...config, ...over }, SLIP); if (!("trades" in result)) throw new Error(result.skipped); return result.trades[0]; };
 /** Move the price inside one candle, `up` / `down` points from the candle's open. */
 const swing = (hhmm: string, up: number, down: number) => (bars: HedgeBar[]) => bars.map((bar) => (bar.time === at(hhmm) ? { ...bar, high: bar.open + up, low: bar.open - down } : bar));
 
@@ -61,6 +61,18 @@ describe("15-Min Hedge backtest engine", () => {
     expect(trade(from("09:17")).entryTime).toBe(at("09:17"));
     expect(trade(from("09:19")).entryTime).toBe(at("09:19"));
     expect(replayHedgeDay(from("09:20"), config, SLIP)).toEqual({ skipped: "no option candles for this day" });
+  });
+  it("trades again after both legs have closed, up to the maximum, only inside the window", () => {
+    const wild = day((_type, bars) => bars.map((bar) => ({ ...bar, low: bar.open - 8 }))); // every candle stops both legs
+    const entries = (over = {}) => { const result = replayHedgeDay(wild, { ...config, ...over }, SLIP); return "trades" in result ? result.trades.map((item) => item.entryTime) : []; };
+    expect(entries()).toEqual(["09:15", "09:16", "09:17", "09:18", "09:19"].map((clock) => at(clock)));
+    expect(entries({ maxTrades: 2 })).toEqual([at("09:15"), at("09:16")]);
+    const one = replayHedgeDay(day(), config, SLIP); // still open when the window ends
+    expect("trades" in one && one.trades).toHaveLength(1);
+    // Live, the day's loss limit stops new entries: 3 lots lose over ₹2,000 a hedge, 10 lots over ₹7,000.
+    const big = backtestHedge15([wild], { ...config, lots: 10 }, SLIP);
+    expect(big.trades).toHaveLength(2);
+    expect(big.skipped[0].reason).toMatch(/09:17: the day's ₹10,000 loss limit/);
   });
   it("picks the strikes without looking ahead: later prices do not change the entry", () => {
     const calm = trade(day());

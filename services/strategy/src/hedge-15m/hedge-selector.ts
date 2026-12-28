@@ -20,11 +20,16 @@ export type Hedge15Config = {
   entryStartMinutes: number; entryEndMinutes: number;
   /** Legs still open this long after entry are closed. */
   holdMinutes: number;
+  /** Hedges per index per day; the next one is bought once both legs of the last are closed, inside the entry window. */
+  maxTrades: number;
   minPremium: number; minOiShare: number; maxEntryCostShare: number;
 };
 export const HEDGE_15M_INDICES = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
+export const MAX_HEDGES_A_DAY = 5;
+/** No new hedge once the day's realised loss reaches this (all indices together). */
+export const HEDGE_DAILY_LOSS = 10_000;
 export const DEFAULT_HEDGE_15M: Hedge15Config = {
-  indices: [...HEDGE_15M_INDICES], lots: 3, stopPoints: 5, targetPoints: 10, entryStartMinutes: 9 * 60 + 15, entryEndMinutes: 9 * 60 + 20, holdMinutes: 15,
+  indices: [...HEDGE_15M_INDICES], lots: 3, stopPoints: 5, targetPoints: 10, entryStartMinutes: 9 * 60 + 15, entryEndMinutes: 9 * 60 + 20, holdMinutes: 15, maxTrades: MAX_HEDGES_A_DAY,
   minPremium: 20, minOiShare: 0.05, maxEntryCostShare: 0.6,
 };
 
@@ -40,7 +45,7 @@ export function hedge15Config(raw: Record<string, unknown> = {}): Hedge15Config 
   const start = num("entryStartMinutes", 555, 915, true);
   return {
     indices, lots: num("lots", 1, 20, true), stopPoints: round2(num("stopPoints", 1, 200)), targetPoints: round2(num("targetPoints", 1, 500)),
-    entryStartMinutes: start, entryEndMinutes: Math.max(start + 1, num("entryEndMinutes", 556, 920, true)), holdMinutes: num("holdMinutes", 1, 120, true),
+    entryStartMinutes: start, entryEndMinutes: Math.max(start + 1, num("entryEndMinutes", 556, 920, true)), holdMinutes: num("holdMinutes", 1, 120, true), maxTrades: num("maxTrades", 1, MAX_HEDGES_A_DAY, true),
     minPremium: num("minPremium", 1, 500), minOiShare: num("minOiShare", 0, 1), maxEntryCostShare: num("maxEntryCostShare", 0.1, 0.95),
   };
 }

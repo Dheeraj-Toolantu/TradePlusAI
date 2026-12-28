@@ -1,4 +1,4 @@
-import { hedge15Config, HEDGE_15M_INDICES, selectHedge, type Hedge15Config, type HedgeLegPick, type HedgeSelection } from "../../../../services/strategy/src/hedge-15m/hedge-selector";
+import { hedge15Config, HEDGE_15M_INDICES, HEDGE_DAILY_LOSS, selectHedge, type Hedge15Config, type HedgeLegPick, type HedgeSelection } from "../../../../services/strategy/src/hedge-15m/hedge-selector";
 import { optionCharges } from "../../../../services/strategy/src/pdl-bf/pdl-bf-engine";
 import { onScalperExit, valueOption, type PositionView, type ScalperContract, type ScalperPlan } from "../../../../services/paper-trading/src/smart-scalper";
 import { readSafeModeState } from "../../../../services/execution/src/safe-mode";
@@ -14,7 +14,7 @@ import { firestoreHedge15Store, type Hedge15Store } from "./store";
  *
  * live.ts calls runHedge15 for NIFTY, BANKNIFTY and SENSEX as soon as the first strikes trade on Groww's WebSocket;
  * the auto-trader's timed passes are the fallback with REST prices. Inside the entry window (09:15 up to 09:20 IST) it picks the best call-put pair (hedge-selector) and buys both, 3 lots
- * each, once per index per day. Each leg has its own stop (−5 points) and target (+10 points) from its fill;
+ * each. Up to `maxTrades` (5) hedges per index per day: the next one once both legs of the last are closed. Each leg has its own stop (−5 points) and target (+10 points) from its fill;
  * the Scalper monitor closes them, and closes whatever is left 15 minutes after entry.
  * If the second leg is refused the first is sold at once: it never leaves half a hedge open.
  */
@@ -42,7 +42,6 @@ const RULE = "HEDGE_15M" as const;
 const MAX_CHAIN_AGE_MS = 30_000;
 /** With the WebSocket connected, the slower REST chain is not used for the first seconds of the window. */
 const LIVE_FIRST_SECONDS = 10;
-const MAX_DAILY_LOSS = 10_000;
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const norm = (value: string) => value.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 const istDate = (ms: number) => new Date(ms + 330 * 60_000).toISOString().slice(0, 10);
@@ -92,6 +91,10 @@ export async function runHedge15(underlying: string, options: { place: boolean }
   try { return await run(underlying, options.place); } finally { state.running.delete(underlying); }
 }
 
+const hedgesOf = (underlying: string, now: number) => [...state.journal.values()].filter((item) => item.underlying === underlying && item.tradingDate === istDate(now)).sort((a, b) => Date.parse(a.entryTime) - Date.parse(b.entryTime));
+/** A refused leg ends the day for that index: buying and selling back again would only cost money. */
+const finished = (hedges: HedgeRecord[], config: Hedge15Config) => hedges.length >= config.maxTrades || hedges.some((item) => item.status === "CANCELLED");
+
 async function run(underlying: string, place: boolean): Promise<HedgeRunResult> {
   await ensureLoaded();
   const config = state.config;
@@ -99,16 +102,19 @@ async function run(underlying: string, place: boolean): Promise<HedgeRunResult> 
   const note = (status: Read["status"], text: string, selection: HedgeSelection | null = null) => { state.reads[underlying] = { at: new Date(now).toISOString(), status, text, selection: selection ?? state.reads[underlying]?.selection ?? null }; };
   const wait = (text: string, selection?: HedgeSelection): HedgeRunResult => { note("WAITING", text, selection ?? null); return { placed: false, waiting: true, summary: `15-Min Hedge ${underlying}: ${text}`, selection }; };
   const block = (text: string, extra: Partial<HedgeRunResult> = {}): HedgeRunResult => { note("BLOCKED", text, extra.selection ?? null); return { placed: false, waiting: false, error: text, summary: "", ...extra }; };
-  const id = `HEDGE15-${istDate(now)}-${underlying}`;
+  const today = hedgesOf(underlying, now);
+  const id = `HEDGE15-${istDate(now)}-${underlying}${today.length ? `-${today.length + 1}` : ""}`;
   const ignoreRules = parallelIgnoreRules(RULE);
   const scalper = getScalper();
 
   if (place) {
     // Cheap checks first: outside the window nothing is fetched.
     if (!config.indices.includes(underlying)) return wait("this index is switched off in the strategy settings");
-    const done = state.journal.get(id);
-    if (done) return wait(done.status === "OPEN" ? `today's hedge is open (${done.legs.filter((leg) => leg.status === "OPEN").map((leg) => leg.symbol).join(" + ")})` : done.status === "CANCELLED" ? "today's hedge was cancelled (one leg was refused); next one on the next trading day" : `today's hedge is closed (net ₹${done.netPnl ?? "--"}); next one on the next trading day`);
     const { weekday, minutes } = istClock(now);
+    const open = today.find((item) => item.status === "OPEN");
+    if (open) return wait(`hedge ${today.length} of ${config.maxTrades} is open (${open.legs.filter((leg) => leg.status === "OPEN").map((leg) => leg.symbol).join(" + ")})`);
+    if (today.some((item) => item.status === "CANCELLED")) return wait("a hedge was cancelled today (one leg was refused); next one on the next trading day");
+    if (today.length && (finished(today, config) || minutes >= config.entryEndMinutes)) return wait(`${today.length} of ${config.maxTrades} hedges closed today (net ₹${round2(today.reduce((sum, item) => sum + (item.netPnl ?? 0), 0))}); next one on the next trading day`);
     if (weekday === 0 || weekday === 6 || minutes < config.entryStartMinutes || minutes >= config.entryEndMinutes) {
       // After the window keep today's reason for not trading on screen.
       const last = state.reads[underlying];
@@ -148,7 +154,7 @@ async function run(underlying: string, place: boolean): Promise<HedgeRunResult> 
       trail: { rule: RULE, costPerUnit: round2(optionCharges(leg.ask, leg.ask, quantity, exchangeOf(underlying)) / quantity) },
       risk: { maxEntry: round2(leg.ask * 1.02), maxTarget: 0, minRiskReward: 0, stopGap: (row.tickSize || 0.05) * 2, feesAtStopPerLot: optionCharges(leg.ask, leg.ask - config.stopPoints, leg.lotSize, exchangeOf(underlying)), lotSize: leg.lotSize, fixedLots: config.lots, premiumPoints: { stop: config.stopPoints, target: config.targetPoints } },
     };
-    return scalper.place(underlying, plan, chain.contracts, { setupId: `${id}-${leg.type}`, settings: { maxDailyLoss: MAX_DAILY_LOSS, maxTrades: 20 }, ignoreRules });
+    return scalper.place(underlying, plan, chain.contracts, { setupId: `${id}-${leg.type}`, settings: { maxDailyLoss: HEDGE_DAILY_LOSS, maxTrades: 20 }, ignoreRules });
   };
   const legs: Array<{ pick: HedgeLegPick; position: PositionView }> = [];
   for (const pick of [call, put]) {
@@ -171,15 +177,16 @@ async function run(underlying: string, place: boolean): Promise<HedgeRunResult> 
   };
   state.journal.set(id, record);
   save(record);
-  const summary = `15-Min Hedge ${underlying}: ${record.legs.map((leg) => `BUY ${leg.symbol} × ${leg.quantity} @ ₹${leg.entry} (SL ₹${leg.stop} · T ₹${leg.target})`).join(" + ")} · time exit ${config.holdMinutes} min`;
+  const summary = `15-Min Hedge ${underlying} (${today.length + 1} of ${config.maxTrades}): ${record.legs.map((leg) => `BUY ${leg.symbol} × ${leg.quantity} @ ₹${leg.entry} (SL ₹${leg.stop} · T ₹${leg.target})`).join(" + ")} · time exit ${config.holdMinutes} min`;
   note("PLACED", summary, selection);
   return { placed: true, waiting: false, summary, position: legs[0].position, selection };
 }
 
-/** For live.ts: the settings, and the indices whose hedge for today is already done. */
+/** For live.ts: the settings, the indices that are done for today, and those with a hedge open now. */
 export async function hedge15Settings(now: number) {
   await ensureLoaded();
-  return { config: state.config, done: HEDGE_15M_INDICES.filter((index) => state.journal.has(`HEDGE15-${istDate(now)}-${index}`)) as string[] };
+  const pick = (test: (hedges: HedgeRecord[]) => boolean): string[] => HEDGE_15M_INDICES.filter((index) => test(hedgesOf(index, now)));
+  return { config: state.config, done: pick((hedges) => finished(hedges, state.config)), open: pick((hedges) => hedges.some((item) => item.status === "OPEN")) };
 }
 export const readHedgeChain = (underlying: string) => { state.origin ||= process.env.SCALPER_MONITOR_ORIGIN ?? `http://127.0.0.1:${process.env.PORT ?? 3000}`; return deps().chain(underlying).catch(() => null); };
 
